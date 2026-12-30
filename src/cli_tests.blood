@@ -1,0 +1,97 @@
+/// Unit tests for CLI argument parsing and validation.
+namespace bserve
+
+test "cli default arguments" {
+    let args: Vec<str> = []
+    let action = parse_args(args.view_of())?
+    let .Run(cfg) = action else { assert false; return }
+    assert cfg.root == "."
+    assert cfg.host == "127.0.0.1"
+    assert cfg.bind_ip == 0x7F00_0001u32
+    assert cfg.port == 8080u16
+    assert !cfg.watch
+    assert !cfg.open
+    assert !cfg.spa
+    assert !cfg.list
+    assert !cfg.quiet
+    assert !cfg.no_color
+    assert !cfg.is_network_exposed()
+}
+
+test "cli flags and directory" {
+    let args: Vec<str> = ["./dist", "--port", "3000", "--host", "0.0.0.0", "--watch", "--open", "--spa", "--list", "--quiet", "--no-color"]
+    let action = parse_args(args.view_of())?
+    let .Run(cfg) = action else { assert false; return }
+    assert cfg.root == "./dist"
+    assert cfg.host == "0.0.0.0"
+    assert cfg.bind_ip == 0u32
+    assert cfg.port == 3000u16
+    assert cfg.watch
+    assert cfg.open
+    assert cfg.spa
+    assert cfg.list
+    assert cfg.quiet
+    assert cfg.no_color
+    assert cfg.is_network_exposed()
+}
+
+test "cli equals syntax and combined short flags" {
+    let args: Vec<str> = ["-wqo", "--port=4173", "--host=localhost", "./public"]
+    let action = parse_args(args.view_of())?
+    let .Run(cfg) = action else { assert false; return }
+    assert cfg.root == "./public"
+    assert cfg.port == 4173u16
+    assert cfg.host == "localhost"
+    assert cfg.bind_ip == 0x7F00_0001u32
+    assert cfg.watch
+    assert cfg.quiet
+    assert cfg.open
+}
+
+test "cli help and version" {
+    let h1: Vec<str> = ["--help"]
+    assert parse_args(h1.view_of())? is .Help
+    let h2: Vec<str> = ["-h"]
+    assert parse_args(h2.view_of())? is .Help
+    let v1: Vec<str> = ["--version"]
+    assert parse_args(v1.view_of())? is .Version
+    let v2: Vec<str> = ["-v"]
+    assert parse_args(v2.view_of())? is .Version
+}
+
+test "cli double dash allows directory starting with hyphen" {
+    let args: Vec<str> = ["-p", "9000", "--", "-site"]
+    let action = parse_args(args.view_of())?
+    let .Run(cfg) = action else { assert false; return }
+    assert cfg.port == 9000u16
+    assert cfg.root == "-site"
+}
+
+test "cli rejects invalid ports" {
+    for bad in ["", "abc", "-1", "65536", "999999", "80x"] {
+        let args: Vec<str> = ["--port", bad.clone()]
+        let res = try parse_args(args.view_of())
+        assert res is .Err(.InvalidPort { .. })
+    }
+}
+
+test "cli rejects invalid hosts" {
+    for bad in ["", "999.0.0.1", "127.0.0", "127.0.0.1.5", "01.0.0.1", "example.com", "127.0.0."] {
+        let args: Vec<str> = ["--host", bad.clone()]
+        let res = try parse_args(args.view_of())
+        assert res is .Err(.InvalidHost { .. })
+    }
+}
+
+test "cli rejects unknown flags, missing values, and extra directories" {
+    let a1: Vec<str> = ["--nope"]
+    assert (try parse_args(a1.view_of())) is .Err(.UnknownFlag { .. })
+    let a2: Vec<str> = ["-z"]
+    assert (try parse_args(a2.view_of())) is .Err(.UnknownFlag { .. })
+    let a3: Vec<str> = ["--port"]
+    assert (try parse_args(a3.view_of())) is .Err(.MissingValue { .. })
+    let a4: Vec<str> = ["-H"]
+    assert (try parse_args(a4.view_of())) is .Err(.MissingValue { .. })
+    let a5: Vec<str> = ["one", "two"]
+    assert (try parse_args(a5.view_of())) is .Err(.UnexpectedArg { .. })
+}

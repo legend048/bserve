@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.27"
+  BLOOD_LINUX_X64_SHA256: "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a"
+  BLOOD_LINUX_ARM64_SHA256: "ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8"
+  BLOOD_MACOS_ARM64_SHA256: "cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a"
+
+jobs:
+  check-and-test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-24.04
+            target: linux-x86_64
+            sha256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            target: linux-arm64
+            sha256: ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8
+          - name: macOS arm64
+            os: macos-15
+            target: macos-arm64
+            sha256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang and LLD (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang lld
+          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
+          if [ "${{ matrix.target }}" = "linux-arm64" ]; then
+            echo "BLOOD_CPU=generic" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install pinned Blood compiler
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${{ matrix.target }}.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          dl="${RUNNER_TEMP}/${archive}"
+          tc="${RUNNER_TEMP}/blood-${BLOOD_VERSION}"
+          curl -fsSL --retry 3 -o "$dl" "$url"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ matrix.sha256 }}  $dl" | sha256sum -c -
+          else
+            echo "${{ matrix.sha256 }}  $dl" | shasum -a 256 -c -
+          fi
+          mkdir -p "$tc"
+          tar -xzf "$dl" -C "$tc"
+          rm -f "$dl"
+          echo "$tc" >> "$GITHUB_PATH"
+          echo "BLOOD_DB=${RUNNER_TEMP}/blood-db" >> "$GITHUB_ENV"
+          "$tc/blood" --version
+
+      - name: Fetch, check, lint, and test
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check --all-errors
+          blood lint
+          blood test --engine native --all-reaching
+
+      - name: Build release binary and smoke test
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build bserve.main --release -o target/bserve
+          ./target/bserve --version
+          ./target/bserve --help

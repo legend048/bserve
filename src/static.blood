@@ -1,0 +1,434 @@
+/// Static file resolution, response builders, and large-file streaming state for bserve.
+namespace bserve
+
+/// Files larger than 1 MiB (without a small byte range) are streamed in 64 KiB chunks via `Outcome.Pull`.
+pub const STREAM_THRESHOLD_BYTES: u64 = 1_048_576u64
+
+/// Chunk size emitted per `Exchange.pull` turn when streaming large files.
+pub const STREAM_CHUNK_BYTES: u64 = 65_536u64
+
+/// Ceiling for buffered `http.StaticReply.into_response` calls (16 MiB).
+pub const MAX_BUFFERED_FILE_BYTES: u64 = 16_777_216u64
+
+/// Stateless cursor tracked across `Exchange.pull` callbacks for streaming large files.
+/// Each pull opens with `ReadNonBlockNoFollow`, reads up to 64 KiB, verifies length stability,
+/// and closes immediately so aborted client connections never leak file descriptors.
+pub struct FileStream {
+    pub path: str
+    pub offset: u64
+    pub remaining: u64
+    pub total_len: u64
+}
+
+/// Reads the next chunk of `s` into `out` and returns the corresponding `http.PullStep`.
+pub fn FileStream.pull_next(mut s: FileStream, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
+    if s.remaining == 0u64 {
+        return .Done
+    }
+    let fd: std.os.Fd = std.sys.Fs.open_os(
+        std.path.OsPath.from_str(s.path),
+        std.sys.OpenHow.ReadNonBlockNoFollow,
+    ) catch {
+        std.sys.IoError { .. } => return .Abort
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fstat: std.sys.Stat = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => return .Abort
+    }
+    if !(fstat.kind is .File) || fstat.len != s.total_len {
+        return .Abort
+    }
+    let want: u64 = if s.remaining < STREAM_CHUNK_BYTES { s.remaining } else { STREAM_CHUNK_BYTES }
+    let n: u64 = std.sys.Fs.read_at(fd, s.offset, want, mut out) catch {
+        std.sys.IoError { .. } => return .Abort
+    }
+    if n == 0u64 || n > want {
+        return .Abort
+    }
+    s.offset += n
+    s.remaining -= n
+    if s.remaining == 0u64 { .Done } else { .More }
+}
+
+/// Result of resolving a request against the filesystem root.
+pub enum ServeOutcome {
+    /// Complete response ready to send immediately.
+    Reply(http.Response)
+    /// Streaming large file response to drive with `Exchange.pull`.
+    Stream { head: http.ResponseHead, stream: FileStream }
+    /// Live-reload SSE stream subscription.
+    Sse { head: http.ResponseHead }
+}
+
+/// Builds a response with `Content-Type`, `X-Content-Type-Options: nosniff`, and HEAD-aware body sizing.
+priv fn build_reply(
+    status: u16,
+    content_type: str,
+    move bytes: Vec<u8>,
+    is_head: bool,
+    no_cache: bool,
+) -> http.Response {
+    let body_len: u64 = bytes.len()
+    let resp: http.Response = if is_head {
+        let base: http.Response = http.Response.empty(status).with_content_type(content_type)
+        if body_len > 0u64 {
+            http.Response {
+                status: base.status,
+                content_type: base.content_type,
+                headers: base.headers,
+                body: .SizedEmpty(body_len),
+            }
+        } else {
+            base
+        }
+    } else if body_len == 0u64 {
+        http.Response.empty(status).with_content_type(content_type)
+    } else {
+        http.Response.bytes(status, move bytes).with_content_type(content_type)
+    }
+    resp = resp.with_header("X-Content-Type-Options", "nosniff")
+    if no_cache {
+        resp = resp.with_header("Cache-Control", "no-cache, no-store, must-revalidate")
+    }
+    resp
+}
+
+/// Builds a redirect response (`308 Permanent Redirect`) preserving query parameters.
+priv fn redirect_reply(location: str, is_head: bool) -> http.Response {
+    let resp: http.Response = http.Response.empty(308u16).with_header("Location", location)
+    if is_head {
+        resp
+    } else {
+        resp.with_header("X-Content-Type-Options", "nosniff")
+    }
+}
+
+/// Builds a `400 Bad Request` response.
+pub fn bad_request_reply(is_head: bool) -> http.Response {
+    let msg: Vec<u8> = std.bytes.of_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>400 Bad Request</title></head><body><h1>400 Bad Request</h1><p>Malformed request path.</p></body></html>\n")
+    build_reply(400u16, "text/html; charset=utf-8", move msg, is_head, true)
+}
+
+/// Builds a `405 Method Not Allowed` response advertising `GET, HEAD`.
+pub fn method_not_allowed_reply() -> http.Response {
+    let msg: Vec<u8> = std.bytes.of_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>405 Method Not Allowed</title></head><body><h1>405 Method Not Allowed</h1></body></html>\n")
+    build_reply(405u16, "text/html; charset=utf-8", move msg, false, true).with_header("Allow", "GET, HEAD")
+}
+
+/// Reads a validated regular file safely (no-follow, regular-file check).
+priv fn read_regular_file_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st: std.sys.Stat = std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(st.kind is .File) {
+        return .None
+    }
+    let fd: std.os.Fd = std.sys.Fs.open_os(
+        std.path.OsPath.from_str(path),
+        std.sys.OpenHow.ReadNonBlockNoFollow,
+    ) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fstat: std.sys.Stat = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(fstat.kind is .File) {
+        return .None
+    }
+    let total: u64 = fstat.len
+    if total == 0u64 {
+        return .Some([])
+    }
+    if total > MAX_BUFFERED_FILE_BYTES {
+        return .None
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let got: u64 = 0u64
+    while got < total {
+        let want: u64 = total - got
+        let n: u64 = std.sys.Fs.read_at(fd, got, want, mut buf) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0u64 || n > want {
+            return .None
+        }
+        got += n
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+/// Builds a `404 Not Found` response, serving `<root>/404.html` if present and safe.
+pub fn not_found_reply(cfg: Config, req_path: str, is_head: bool) -> http.Response needs { std.sys.Fs } {
+    let custom_path: str = join_root_rel(cfg.root_real, "404.html")
+    if (try std.sys.Fs.resolve(custom_path)) is .Ok(resolved) {
+        if is_resolved_path_safe(cfg.root_real, resolved) {
+            if read_regular_file_bytes(resolved) is .Some(raw) {
+                let body: Vec<u8> = if cfg.watch {
+                    inject_live_reload(raw.view_of())
+                } else {
+                    move raw
+                }
+                return build_reply(404u16, "text/html; charset=utf-8", move body, is_head, cfg.watch)
+            }
+        }
+    }
+    let escaped: str = html.escape_text(req_path)
+    let html_body: str = "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>404 Not Found</title><style>:root{color-scheme:light dark;font-family:system-ui,-apple-system,sans-serif}body{display:grid;place-items:center;min-height:90vh;margin:0;padding:1rem;text-align:center}code{padding:.15em .4em;border-radius:4px;background:rgba(128,128,128,.15)}</style></head>\n<body><main><h1>404 Not Found</h1><p>No resource found at <code>$escaped</code>.</p></main></body>\n</html>\n"
+    build_reply(404u16, "text/html; charset=utf-8", std.bytes.of_str(html_body), is_head, true)
+}
+
+priv fn set_head_header(mut head: http.ResponseHead, name: str, value: str) -> bool {
+    head.headers.set(name, value) catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return false
+    }
+    true
+}
+
+/// Builds a streaming `http.ResponseHead` for a large regular file (`> 1 MiB`).
+priv fn build_stream_head(content_type: str, total_len: u64, etag: str, last_modified: str) -> http.ResponseHead {
+    let head: http.ResponseHead = http.ResponseHead.new(200u16)
+    let _ = set_head_header(mut head, "Content-Type", content_type)
+    let _ = set_head_header(mut head, "X-Content-Type-Options", "nosniff")
+    let _ = set_head_header(mut head, "Accept-Ranges", "bytes")
+    if !etag.is_empty() {
+        let _ = set_head_header(mut head, "ETag", etag)
+    }
+    if !last_modified.is_empty() {
+        let _ = set_head_header(mut head, "Last-Modified", last_modified)
+    }
+    let _ = set_head_header(mut head, "Content-Length", "$total_len")
+    head
+}
+
+/// Serves a validated, canonicalized regular file inside `cfg.root_real`.
+priv fn serve_regular_file(
+    cfg: Config,
+    resolved: str,
+    rel_name: str,
+    req: http.Request,
+    is_head: bool,
+) -> ServeOutcome needs { std.sys.Fs } {
+    let ct: str = content_type_for(rel_name)
+    let is_html: bool = is_html_content_type(ct)
+
+    // In `--watch` mode, inject the live-reload client script into HTML responses without touching disk.
+    if cfg.watch && is_html {
+        if read_regular_file_bytes(resolved) is .Some(raw) {
+            let injected: Vec<u8> = inject_live_reload(raw.view_of())
+            return .Reply(build_reply(200u16, ct, move injected, is_head, true))
+        }
+        return .Reply(not_found_reply(cfg, "/$rel_name", is_head))
+    }
+
+    // Check file metadata to decide between buffered/conditional `http.open_static_file` and chunked streaming.
+    let st: std.sys.Stat = std.sys.Fs.stat_os(std.path.OsPath.from_str(resolved)) catch {
+        std.sys.IoError { .. } => return .Reply(not_found_reply(cfg, "/$rel_name", is_head))
+    }
+    if !(st.kind is .File) {
+        return .Reply(not_found_reply(cfg, "/$rel_name", is_head))
+    }
+    let has_range: bool = req.header("range") is .Some(_)
+    if st.len > STREAM_THRESHOLD_BYTES && !has_range {
+        let fd: std.os.Fd = std.sys.Fs.open_os(
+            std.path.OsPath.from_str(resolved),
+            std.sys.OpenHow.ReadNonBlockNoFollow,
+        ) catch {
+            std.sys.IoError { .. } => return .Reply(not_found_reply(cfg, "/$rel_name", is_head))
+        }
+        let fstat: std.sys.Stat = std.sys.Fs.stat_fd(fd) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Reply(not_found_reply(cfg, "/$rel_name", is_head))
+            }
+        }
+        if !(fstat.kind is .File) {
+            std.sys.Fs.close_quiet(move fd)
+            return .Reply(not_found_reply(cfg, "/$rel_name", is_head))
+        }
+        let etag: str = http.file_etag(fstat.len, fstat.modified)
+        let last_mod: str = http.format_date(fstat.modified)
+        if is_head {
+            std.sys.Fs.close_quiet(move fd)
+            let base: http.Response = http.Response {
+                status: 200u16,
+                content_type: ct,
+                headers: "",
+                body: .SizedEmpty(fstat.len),
+            }
+                .with_header("Accept-Ranges", "bytes")
+                .with_header("ETag", etag)
+                .with_header("Last-Modified", last_mod)
+                .with_header("X-Content-Type-Options", "nosniff")
+            return .Reply(move base)
+        }
+        let head: http.ResponseHead = build_stream_head(ct, fstat.len, etag, last_mod)
+        std.sys.Fs.close_quiet(move fd)
+        return .Stream {
+            head,
+            stream: FileStream {
+                path: resolved.clone(),
+                offset: 0u64,
+                remaining: fstat.len,
+                total_len: fstat.len,
+            },
+        }
+    }
+
+    // Small/medium files (or Range requests) reuse official `http.open_static_file` for ETag/304/206/416.
+    let opts: http.FileOptions = http.FileOptions {
+        index: .None,
+        cache_control: if cfg.watch { .Some("no-cache") } else { .None },
+        symlinks: .WithinRoot,
+        dotfiles: .Forbid,
+        redirect_trailing_slash: false,
+        max_buffered_bytes: MAX_BUFFERED_FILE_BYTES,
+        nosniff: true,
+        sniff_content_type: true,
+    }
+    let reply: http.StaticReply = http.open_static_file(
+        std.path.OsPath.from_str(cfg.root_real),
+        "/$rel_name",
+        req,
+        opts,
+    )
+    let resp: http.Response = reply.into_response(MAX_BUFFERED_FILE_BYTES)
+    .Reply(move resp)
+}
+
+/// Returns `true` when `req` is eligible for SPA fallback to `index.html`.
+priv fn is_spa_eligible(req: http.Request, rel: str) -> bool {
+    if has_asset_extension(rel) {
+        return false
+    }
+    match req.header("accept") {
+        .None => true
+        .Some(accept) => {
+            let lower: str = std.text.ascii_lower_str(accept)
+            lower.is_empty() || lower.contains("text/html") || lower.contains("*/*")
+        }
+    }
+}
+
+/// Attempts to serve `<root_real>/index.html` for SPA fallback.
+priv fn try_spa_fallback(cfg: Config, req: http.Request, is_head: bool) -> Option<ServeOutcome> needs { std.sys.Fs } {
+    let idx_cand: str = join_root_rel(cfg.root_real, "index.html")
+    let resolved: str = std.sys.Fs.resolve(idx_cand) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !is_resolved_path_safe(cfg.root_real, resolved) {
+        return .None
+    }
+    let st: std.sys.Stat = std.sys.Fs.stat_os(std.path.OsPath.from_str(resolved)) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(st.kind is .File) {
+        return .None
+    }
+    .Some(serve_regular_file(cfg, resolved, "index.html", req, is_head))
+}
+
+/// Extracts the raw request target string from `req.rx` safely.
+priv fn raw_target_of(req: http.Request) -> Option<str> {
+    let off: u64 = req.head.target.off.to_u64()
+    let len: u64 = req.head.target.len.to_u64()
+    let rx: [u8] = req.rx.view_of()
+    if off > rx.len() || len > rx.len() - off {
+        return .None
+    }
+    (try std.text.from_utf8_slice(rx[off..(off + len)])).ok()
+}
+
+/// Top-level request router and static file handler for `bserve`.
+pub fn route_request(cfg: Config, req: http.Request) -> ServeOutcome needs { std.sys.Fs } {
+    let method: http.Method = req.method()
+    let is_head: bool = match method {
+        .Get => false
+        .Head => true
+        _ => return .Reply(method_not_allowed_reply())
+    }
+    let .Some(target) = raw_target_of(req) else {
+        return .Reply(bad_request_reply(is_head))
+    }
+
+    // Handle live-reload SSE endpoint when `--watch` is enabled.
+    if cfg.watch {
+        let qpos: u64 = target.find("?") ?? target.len()
+        let raw_path: str = target[0u64..qpos].clone()
+        if raw_path == RELOAD_SSE_PATH {
+            if is_head {
+                let r: http.Response = http.Response.empty(200u16)
+                    .with_content_type("text/event-stream")
+                    .with_header("Cache-Control", "no-cache")
+                    .with_header("X-Accel-Buffering", "no")
+                return .Reply(move r)
+            }
+            return .Sse { head: http.ResponseHead.sse() }
+        }
+    }
+
+    let (rel, trailing_slash, query): (str, bool, str) = match validate_request_target(target) {
+        .Ok { rel, trailing_slash, query } => (rel, trailing_slash, query)
+        .BadRequest => return .Reply(bad_request_reply(is_head))
+        .Blocked => return .Reply(not_found_reply(cfg, "/", is_head))
+    }
+    let display_path: str = if rel.is_empty() { "/" } else { "/$rel" }
+
+    let cand: str = join_root_rel(cfg.root_real, rel)
+    let resolved_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(cand)
+    if resolved_res is .Ok(resolved) {
+        if !is_resolved_path_safe(cfg.root_real, resolved) {
+            return .Reply(not_found_reply(cfg, display_path, is_head))
+        }
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_os(std.path.OsPath.from_str(resolved))
+        if st_res is .Ok(st) {
+            match st.kind {
+                .File => {
+                    return serve_regular_file(cfg, resolved, rel, req, is_head)
+                }
+                .Dir => {
+                    let idx_rel: str = if rel.is_empty() { "index.html" } else { "$rel/index.html" }
+                    let idx_cand: str = join_root_rel(cfg.root_real, idx_rel)
+                    let has_index: Option<str> = match (try std.sys.Fs.resolve(idx_cand)) {
+                        .Ok(idx_real) => {
+                            if is_resolved_path_safe(cfg.root_real, idx_real) {
+                                match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(idx_real))) {
+                                    .Ok(ist) if ist.kind is .File => .Some(idx_real)
+                                    _ => .None
+                                }
+                            } else {
+                                .None
+                            }
+                        }
+                        .Err(_) => .None
+                    }
+                    if !trailing_slash && !rel.is_empty() && (has_index is .Some(_) || cfg.list) {
+                        let qpos: u64 = target.find("?") ?? target.len()
+                        let loc: str = "${target[0u64..qpos]}/$query"
+                        return .Reply(redirect_reply(loc, is_head))
+                    }
+                    if has_index is .Some(idx_real) {
+                        return serve_regular_file(cfg, idx_real, idx_rel, req, is_head)
+                    }
+                    if cfg.list {
+                        let listing_res: Result<Vec<u8>, std.sys.IoError> = try build_directory_listing(cfg.root_real, rel, resolved, cfg.watch)
+                        match move listing_res {
+                            .Ok(html_bytes) => {
+                                return .Reply(build_reply(200u16, "text/html; charset=utf-8", move html_bytes, is_head, true))
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if cfg.spa && is_spa_eligible(req, rel) {
+        if try_spa_fallback(cfg, req, is_head) is .Some(outcome) {
+            return outcome
+        }
+    }
+    .Reply(not_found_reply(cfg, display_path, is_head))
+}

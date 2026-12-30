@@ -1,0 +1,373 @@
+/// HTTP server wiring (`http.Exchange`, `http.SseHub`, `http.Ticker`, and `http.BoundServer`).
+namespace bserve
+
+/// Per-request tracking info stored until `on_close` emits the access log line and cleans up streams/SSE.
+@derive(Copy)
+priv struct ReqLogEntry {
+    priv start_ns: u64
+    priv status: u16
+    priv method: http.Method
+    priv flight_id: u64
+    priv is_sse: bool
+}
+
+/// Converts an `http.Method` to its uppercase display string.
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Options => "OPTIONS"
+        .Trace => "TRACE"
+        .Connect => "CONNECT"
+        .Query => "QUERY"
+    }
+}
+
+/// Mutable state owned by the single-threaded reactor `BserveExchange` layer.
+priv struct ServerState {
+    priv next_flight: u64
+    priv streams: Map<u64, FileStream>
+    priv logs: Map<u64, (ReqLogEntry, str)>
+}
+
+priv fn server_state_new() -> ServerState {
+    ServerState {
+        next_flight: 1u64,
+        streams: Map.new(),
+        logs: Map.new(),
+    }
+}
+
+/// Extracts a clean display path (without query string) for request logging.
+priv fn log_path_of(req: http.Request) -> str {
+    let raw: [u8] = req.path()
+    let s: str = std.text.from_utf8_slice(raw) ?? "/"
+    if s.is_empty() { "/" } else { s }
+}
+
+/// Primary `http.Exchange` implementation serving static files, directory listings, SPA fallback,
+/// large-file `Outcome.Pull` streams, and live-reload `Outcome.Sse` connections.
+pub layer BserveExchange(cfg: Config, colors: Colors): http.Exchange needs { http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let state: std.sync.Mutex<ServerState> = std.sync.Mutex.new(server_state_new())
+
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let start_ns: u64 = std.sys.Clock.now()
+        let method: http.Method = req.method()
+        let disp_path: str = log_path_of(req)
+
+        match route_request(cfg, req) {
+            .Reply(resp) => {
+                let status: u16 = resp.status
+                std.sync.Mutex.with<ServerState, ()>(state) { mut st =>
+                    st.logs.insert(meta.request_id, (ReqLogEntry { start_ns, status, method, flight_id: 0u64, is_sse: false }, disp_path))
+                }
+                http.Outcome.Reply(move resp)
+            }
+            .Stream { head, stream } => {
+                let fid: u64 = std.sync.Mutex.with<ServerState, u64>(state) { mut st =>
+                    let id: u64 = st.next_flight
+                    st.next_flight = std.u64.wrapping_add(st.next_flight, 1u64)
+                    st.streams.insert(id, move stream)
+                    st.logs.insert(meta.request_id, (ReqLogEntry { start_ns, status: head.status, method, flight_id: id, is_sse: false }, disp_path))
+                    id
+                }
+                http.Outcome.Pull { head: move head, flight: http.FlightId.new(fid) }
+            }
+            .Sse { head } => {
+                let _ = http.SseHub.subscribe(meta.conn_id, RELOAD_TOPIC)
+                let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame { event: "connected", id: "0", data: "ok" })
+                std.sync.Mutex.with<ServerState, ()>(state) { mut st =>
+                    st.logs.insert(meta.request_id, (ReqLogEntry { start_ns, status: 200u16, method, flight_id: 0u64, is_sse: true }, disp_path))
+                }
+                http.Outcome.Sse { head: move head, flight: http.FlightId.new(0u64) }
+            }
+        }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        std.sync.Mutex.with<ServerState, ()>(state) { mut st =>
+            if st.logs.remove(meta.request_id) is .Some((entry, path)) {
+                let updated: ReqLogEntry = ReqLogEntry {
+                    start_ns: entry.start_ns,
+                    status: head.status,
+                    method: entry.method,
+                    flight_id: entry.flight_id,
+                    is_sse: entry.is_sse,
+                }
+                st.logs.insert(meta.request_id, (updated, path))
+            }
+        }
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let fid: u64 = flight.raw()
+        let taken: Option<FileStream> = std.sync.Mutex.with<ServerState, Option<FileStream>>(state) { mut st =>
+            st.streams.remove(fid)
+        }
+        let .Some(stream) = move taken else {
+            return .Done
+        }
+        let step: http.PullStep = stream.pull_next(mut out)
+        match step {
+            .More | .Wait => {
+                std.sync.Mutex.with<ServerState, ()>(state) { mut st =>
+                    st.streams.insert(fid, move stream)
+                }
+                step
+            }
+            .Done | .Abort => step
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let removed: Option<(ReqLogEntry, str)> = std.sync.Mutex.with<ServerState, Option<(ReqLogEntry, str)>>(state) { mut st =>
+            let item: Option<(ReqLogEntry, str)> = st.logs.remove(meta.request_id)
+            if item is .Some((entry, _)) && entry.flight_id != 0u64 {
+                let _ = st.streams.remove(entry.flight_id)
+            }
+            item
+        }
+        if removed is .Some((entry, path)) {
+            if entry.is_sse {
+                http.SseHub.unsubscribe_all(meta.conn_id)
+            }
+            let now: u64 = std.sys.Clock.now()
+            let elapsed: u64 = if now >= entry.start_ns { now - entry.start_ns } else { 0u64 }
+            log_request(cfg.quiet, colors, entry.status, method_name(entry.method), path, elapsed)
+        }
+    }
+}
+
+/// Shared state protected by mutex for the periodic watcher ticker.
+priv struct WatchState {
+    priv watcher: Option<watch.Watch>
+    priv seq: u64
+}
+
+/// Periodic watcher ticker that drains coalesced filesystem events and broadcasts SSE reload frames.
+pub layer WatchTicker(cfg: Config, colors: Colors, w: std.sync.Shared<std.sync.Mutex<WatchState>>): http.Ticker needs { http.SseHub, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let (changed, seq): (Vec<str>, u64) = std.sync.Shared.with_mutex<WatchState, (Vec<str>, u64)>(w) { mut slot =>
+            let taken: Option<watch.Watch> = std.mem.replace<Option<watch.Watch>>(mut slot.watcher, .None)
+            let list: Vec<str> = match move taken {
+                .Some(watcher) => {
+                    let evs: Vec<str> = poll_watcher_changes(mut watcher, cfg.root_real)
+                    let prev: Option<watch.Watch> = std.mem.replace<Option<watch.Watch>>(mut slot.watcher, .Some(move watcher))
+                    match move prev {
+                        .Some(old) => old.close()
+                        .None => {}
+                    }
+                    evs
+                }
+                .None => []
+            }
+            if !list.is_empty() {
+                slot.seq = std.u64.wrapping_add(slot.seq, 1u64)
+            }
+            (list, slot.seq)
+        }
+        if !changed.is_empty() {
+            let last_path: str = changed[changed.len() - 1u64].clone()
+            for rel in changed {
+                log_reload(cfg.quiet, colors, rel)
+            }
+            let frame: http.SseFrame = http.SseFrame {
+                event: "reload",
+                id: "$seq",
+                data: last_path,
+            }
+            let _ = http.SseHub.publish(RELOAD_TOPIC, frame)
+        }
+        .Continue
+    }
+}
+
+/// Builds the `http.ServerConfig` for `bserve` with bounded request limits and fast graceful drain.
+pub fn make_server_config(cfg: Config, watch_active: bool) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: cfg.bind_ip,
+        port: cfg.port,
+        reuseport: false,
+        config: http.Config {
+            max_head: 8192u64,
+            max_headers: 64u64,
+            max_body: 65_536u64,
+            read_progress_ms: 10_000u64,
+            idle_ms: 30_000u64,
+            write_ms: 30_000u64,
+            linger_ms: 2000u64,
+        },
+        max_conns: 1024u64,
+        tick_ms: if watch_active { .Some(75u64) } else { .None },
+        drain_ms: 2000u64,
+        handshake_timeout_ms: 10_000u64,
+    }
+}
+
+/// Best-effort non-blocking launch of the system's default browser for `url`.
+pub fn open_browser(url: str) needs { std.sys.Process } {
+    let cmd_opt: Option<std.sys.Command> = match std.os.target() {
+        .MacOs => {
+            let c: std.sys.Command = std.sys.command("open")
+            std.sys.arg(mut c, url)
+            .Some(move c)
+        }
+        .Linux => {
+            let c: std.sys.Command = std.sys.command("xdg-open")
+            std.sys.arg(mut c, url)
+            .Some(move c)
+        }
+        .Windows => {
+            let c: std.sys.Command = std.sys.command("cmd")
+            std.sys.arg(mut c, "/c")
+            std.sys.arg(mut c, "start")
+            std.sys.arg(mut c, "")
+            std.sys.arg(mut c, url)
+            .Some(move c)
+        }
+        _ => .None
+    }
+    if cmd_opt is .Some(cmd) {
+        let _res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    }
+}
+
+/// Validates and resolves `cfg.root`, binds the HTTP listener, runs the event loop until `SIGINT`/`SIGTERM`,
+/// and cleans up watcher/signal/socket resources on exit.
+pub fn run_server(mut cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.os.Libc } {
+    let colors: Colors = Colors.detect(cfg.no_color)
+
+    let root_real: str = std.sys.Fs.resolve(cfg.root) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bserve: cannot access directory '${cfg.root}': ${kind.message()}")
+            return EXIT_RUNTIME
+        }
+    }
+    let root_st: std.sys.Stat = std.sys.Fs.stat_os(std.path.OsPath.from_str(root_real)) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bserve: cannot stat directory '${cfg.root}': ${kind.message()}")
+            return EXIT_RUNTIME
+        }
+    }
+    if !(root_st.kind is .Dir) {
+        std.sys.Stdio.eprintln("bserve: '${cfg.root}' is not a directory")
+        return EXIT_RUNTIME
+    }
+    cfg.root_real = root_real.clone()
+
+    let watcher_opt: Option<watch.Watch> = if cfg.watch {
+        match open_watcher(root_real) {
+            .Some(w) => .Some(move w)
+            .None => {
+                std.sys.Stdio.eprintln("bserve: warning: filesystem watcher unavailable; live reload disabled")
+                cfg.watch = false
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    let watch_active: bool = watcher_opt is .Some(_)
+
+    let srv_cfg: http.ServerConfig = make_server_config(cfg, watch_active)
+    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(move srv_cfg) catch {
+        std.sys.IoError { kind, .. } => {
+            match move watcher_opt { .Some(w) => w.close(), .None => {} }
+            std.sys.Stdio.eprintln("bserve: failed to bind ${cfg.host}:${cfg.port}: ${kind.message()}")
+            return EXIT_RUNTIME
+        }
+    }
+    let bound_port: u16 = server.port()
+    handle.release()
+
+    let signals_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([.Int, .Term])
+    let .Ok(signals) = move signals_res else {
+        server.close()
+        match move watcher_opt { .Some(w) => w.close(), .None => {} }
+        std.sys.Stdio.eprintln("bserve: failed to install signal handler")
+        return EXIT_RUNTIME
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+
+    print_banner(cfg, bound_port, colors, watch_active)
+    if cfg.open {
+        open_browser(cfg.display_url(bound_port))
+    }
+
+    let ok: bool = match move watcher_opt {
+        .Some(watcher) => {
+            let w_shared: std.sync.Shared<std.sync.Mutex<WatchState>> = std.sync.Shared.new_mutex<WatchState>(WatchState { watcher: .Some(move watcher), seq: 0u64 })
+            defer {
+                std.sync.Shared.release_with<std.sync.Mutex<WatchState>>(move w_shared, |move m: std.sync.Mutex<WatchState>| {
+                    let WatchState { watcher: leftover, seq: _ } = std.sync.Mutex.into_inner<WatchState>(move m)
+                    match move leftover { .Some(w) => w.close(), .None => {} }
+                })
+            }
+            let srv_slot: Option<http.BoundServer> = .Some(move server)
+            defer {
+                match move srv_slot { .Some(s) => s.close(), .None => {} }
+            }
+            try {
+                provide {
+                    http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64u64, max_topics: 8u64, max_topics_per_conn: 4u64 })
+                    http.WorkerLane.None
+                    http.PipeLane.None
+                    BserveExchange(cfg, colors)
+                    WatchTicker(cfg, colors, w_shared)
+                } {
+                    let taken_srv: Option<http.BoundServer> = std.mem.replace<Option<http.BoundServer>>(mut srv_slot, .None)
+                    let .Some(s) = move taken_srv else { return EXIT_RUNTIME }
+                    let run_ok: bool = true
+                    s.run_on_signals(signals) catch {
+                        std.sys.IoError { kind, .. } => {
+                            std.sys.Stdio.eprintln("bserve: server error: ${kind.message()}")
+                            run_ok = false
+                        }
+                        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                            std.sys.Stdio.eprintln("bserve: route conflict")
+                            run_ok = false
+                        }
+                    }
+                    run_ok
+                }
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        .None => {
+            provide {
+                http.SseHub.None
+                http.Ticker.None
+                http.WorkerLane.None
+                http.PipeLane.None
+                BserveExchange(cfg, colors)
+            } {
+                let run_ok: bool = true
+                server.run_on_signals(signals) catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("bserve: server error: ${kind.message()}")
+                        run_ok = false
+                    }
+                    http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                        std.sys.Stdio.eprintln("bserve: route conflict")
+                        run_ok = false
+                    }
+                }
+                run_ok
+            }
+        }
+    }
+
+    if ok {
+        EXIT_OK
+    } else {
+        std.sys.Stdio.eprintln("bserve: server terminated with an error")
+        EXIT_RUNTIME
+    }
+}

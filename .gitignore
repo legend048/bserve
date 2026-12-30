@@ -1,0 +1,26 @@
+# Build artifacts
+/target/
+*.exe
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.pdb
+
+# Blood local store / caches
+.blood/
+*.k2
+
+# Benchmarks temporary outputs
+/benchmarks/tmp/
+/benchmarks/*.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

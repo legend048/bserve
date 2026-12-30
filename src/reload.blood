@@ -1,0 +1,64 @@
+/// Live-reload Server-Sent Events endpoint constant and HTML script injector.
+namespace bserve
+
+/// Reserved SSE endpoint path for live reload notifications.
+pub const RELOAD_SSE_PATH: str = "/__bserve/events"
+
+/// SSE pub/sub topic name shared between the watcher ticker and connected browsers.
+pub const RELOAD_TOPIC: str = "bserve-reload"
+
+/// Self-contained browser live-reload client script injected when `--watch` is enabled.
+/// Uses `EventSource` for automatic reconnection and reloads cleanly on `reload` events.
+pub const LIVE_RELOAD_SCRIPT: str = "<script>(function(){if(!window.EventSource)return;var s=new EventSource(\"/__bserve/events\");s.addEventListener(\"reload\",function(){window.location.reload()});s.onmessage=function(){window.location.reload()}})();</script>"
+
+/// Finds the last ASCII case-insensitive occurrence of `needle` inside `haystack`.
+priv fn rfind_ascii_ci(haystack: [u8], needle: [u8]) -> Option<u64> {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 || nlen > hlen {
+        return .None
+    }
+    let i: u64 = hlen - nlen + 1u64
+    while i > 0u64 {
+        let start: u64 = i - 1u64
+        let matched: bool = for j in 0u64..nlen {
+            let a: u8 = haystack[start + j]
+            let b: u8 = needle[j]
+            let al: u8 = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+            let bl: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if al != bl {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(start)
+        }
+        i = start
+    }
+    .None
+}
+
+/// Returns a new byte buffer containing `html` with `LIVE_RELOAD_SCRIPT` injected before the last
+/// `</body>` tag (or `</html>` if no `</body>` exists, or appended at EOF otherwise).
+/// Never modifies the original file on disk.
+pub fn inject_live_reload(html: [u8]) -> Vec<u8> {
+    let insert_at: u64 = match rfind_ascii_ci(html, b"</body>") {
+        .Some(pos) => pos
+        .None => match rfind_ascii_ci(html, b"</html>") {
+            .Some(pos) => pos
+            .None => html.len()
+        }
+    }
+    let script: [u8] = LIVE_RELOAD_SCRIPT
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(html.len() + script.len() + 1u64)
+    if insert_at > 0u64 {
+        out.push_bytes(html[0u64..insert_at])
+    }
+    out.push_bytes(script)
+    if insert_at < html.len() {
+        out.push_bytes(html[insert_at..html.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

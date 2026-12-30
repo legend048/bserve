@@ -1,0 +1,258 @@
+/// URL path decoding, normalization, traversal prevention, and sensitive-file filtering.
+namespace bserve
+
+/// Outcome of validating and normalizing a raw HTTP request target.
+@derive(std.Eq, std.Show)
+pub enum PathVerdict {
+    /// Safe root-relative path with normalized segments (no leading or trailing slash).
+    /// `rel == ""` denotes the root directory itself.
+    Ok { rel: str, trailing_slash: bool, query: str }
+    /// Syntactically invalid request target (not starting with `/`, control chars, bad percent escape, NUL).
+    BadRequest
+    /// Path escapes root, targets a hidden/dotfile, or matches a sensitive filename/extension.
+    Blocked
+}
+
+/// Returns `true` when `seg` is a Windows-reserved device name, NTFS stream, or trailing dot/space.
+pub fn is_unsafe_win_segment(seg: str) -> bool {
+    if seg.is_empty() {
+        return false
+    }
+    if seg.ends_with(".") || seg.ends_with(" ") {
+        return true
+    }
+    if std.bytes.count_byte(seg, ':') > 0u64 {
+        return true
+    }
+    let end: u64 = seg.find(".") ?? seg.len()
+    while end > 0u64 && seg.byte(end - 1u64) == ' ' {
+        end -= 1u64
+    }
+    let stem: str = std.text.ascii_upper_str(seg[0u64..end].clone())
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" {
+        return true
+    }
+    if stem.len() == 4u64 && (stem.starts_with("COM") || stem.starts_with("LPT")) {
+        let d: u8 = stem.byte(3u64)
+        return d >= '1' && d <= '9'
+    }
+    false
+}
+
+/// Returns `true` when a single path segment is hidden (dotfile) or a sensitive credential/key file.
+pub fn is_sensitive_segment(seg: str) -> bool {
+    if seg.is_empty() {
+        return false
+    }
+    // Block all dotfiles / dot-directories (.env, .git, .ssh, .htaccess, .DS_Store, etc.).
+    if seg.starts_with(".") {
+        return true
+    }
+    let lower: str = std.text.ascii_lower_str(seg)
+    if lower == "id_rsa"
+        || lower == "id_rsa.pub"
+        || lower == "id_ed25519"
+        || lower == "id_ed25519.pub"
+        || lower == "id_ecdsa"
+        || lower == "id_ecdsa.pub"
+        || lower == "id_dsa"
+        || lower == "id_dsa.pub"
+        || lower == "authorized_keys"
+        || lower == "known_hosts"
+        || lower == "shadow"
+        || lower == "passwd"
+    {
+        return true
+    }
+    if lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".kdbx")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".keystore")
+    {
+        return true
+    }
+    false
+}
+
+/// Returns `true` when every segment of a normalized POSIX-style relative path is safe to expose.
+pub fn is_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() {
+        return true
+    }
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        if is_sensitive_segment(seg) {
+            return false
+        }
+        if std.os.target() is .Windows && is_unsafe_win_segment(seg) {
+            return false
+        }
+    }
+    true
+}
+
+/// Joins normalized segment slice with `/`.
+priv fn join_segments(segs: [str]) -> str {
+    if segs.is_empty() {
+        return ""
+    }
+    let out: str = ""
+    for i in 0u64..segs.len() {
+        if i > 0u64 {
+            out.push("/")
+        }
+        out.push(segs[i])
+    }
+    out
+}
+
+/// Checks if a byte slice contains ASCII control bytes (`< 0x20` or `0x7F`).
+priv fn has_control_byte(bytes: [u8]) -> bool {
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses, percent-decodes once, normalizes, and validates a raw HTTP request target.
+///
+/// Rejects:
+/// - Targets not starting with `/` or containing `#` / control characters / raw `\`.
+/// - Malformed `%XX` sequences or invalid UTF-8 after decoding.
+/// - Decoded NUL bytes, control bytes, decoded `/` or `\` inside segments.
+/// - Parent-directory traversal (`..`) that escapes above root.
+/// - Hidden dotfiles (`.env`, `.git`, ...) and sensitive key/credential filenames.
+pub fn validate_request_target(target: str) -> PathVerdict {
+    if !target.starts_with("/") {
+        return .BadRequest
+    }
+    let tb: [u8] = target
+    for i in 0u64..tb.len() {
+        let b: u8 = tb[i]
+        if b < 0x20u8 || b == 0x7Fu8 || b == '#' || b == '\\' {
+            return .BadRequest
+        }
+    }
+    let qpos: u64 = target.find("?") ?? target.len()
+    let raw_path: str = target[0u64..qpos].clone()
+    let query: str = if qpos < target.len() { target[qpos..target.len()].clone() } else { "" }
+
+    // Reject encoded separators (%2f / %5c) and encoded NUL (%00) cleanly per segment.
+    let trailing_slash: bool = raw_path.ends_with("/")
+    let norm: Vec<str> = []
+    let raw_tail: str = raw_path[1u64..raw_path.len()].clone()
+    let raw_segs: Vec<str> = raw_tail.split("/")
+    let seg_count: u64 = raw_segs.len()
+
+    for idx in 0u64..seg_count {
+        let raw_seg: str = raw_segs[idx]
+        if raw_seg.is_empty() {
+            continue
+        }
+        let decoded: str = ""
+        std.url.decode_segment(raw_seg, mut decoded) catch {
+            std.Malformed { .. } => return .BadRequest
+        }
+        if decoded.is_empty() {
+            return .BadRequest
+        }
+        let db: [u8] = decoded
+        if has_control_byte(db) {
+            return .BadRequest
+        }
+        if std.bytes.count_byte(db, '/') > 0u64 || std.bytes.count_byte(db, '\\') > 0u64 {
+            return .Blocked
+        }
+        if decoded == "." {
+            continue
+        }
+        if decoded == ".." {
+            // Reject any `..` traversal attempt immediately so security checks are unambiguous.
+            return .Blocked
+        }
+        if is_sensitive_segment(decoded) {
+            return .Blocked
+        }
+        if std.os.target() is .Windows && is_unsafe_win_segment(decoded) {
+            return .Blocked
+        }
+        norm.push(move decoded)
+    }
+
+    let rel: str = join_segments(norm.view_of())
+    .Ok { rel, trailing_slash, query }
+}
+
+/// Checks whether a canonicalized filesystem path `resolved` stays inside `root_real`
+/// AND whether every relative segment beneath `root_real` passes sensitive/dotfile rules.
+pub fn is_resolved_path_safe(root_real: str, resolved: str) -> bool {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if resolved == root_real {
+        return true
+    }
+    if !std.path.is_under_in(flavor, resolved, root_real) {
+        return false
+    }
+    let rel: str = std.path.relative_in(flavor, root_real, resolved)
+    if rel.is_empty() || rel == "." {
+        return true
+    }
+    if std.path.is_abs_in(flavor, rel) {
+        return false
+    }
+    let is_win: bool = flavor is .Windows
+    let sep: str = if is_win { "\\" } else { "/" }
+    for seg in rel.split(sep) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        if is_sensitive_segment(seg) {
+            return false
+        }
+        if is_win && is_unsafe_win_segment(seg) {
+            return false
+        }
+    }
+    true
+}
+
+/// Joins a canonicalized `root_real` directory with a validated POSIX-style `rel` path.
+pub fn join_root_rel(root_real: str, rel: str) -> str {
+    if rel.is_empty() {
+        return root_real.clone()
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let out: str = root_real.clone()
+    for seg in rel.split("/") {
+        if !seg.is_empty() {
+            out = std.path.join_in(flavor, out, seg)
+        }
+    }
+    out
+}
+
+/// Converts an absolute path from the watcher into a clean POSIX-style path relative to `root_real`.
+/// Returns `.None` if `abs_path` is outside `root_real` or traverses a sensitive segment.
+pub fn relative_display_path(root_real: str, abs_path: str) -> Option<str> {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if !std.path.is_under_in(flavor, abs_path, root_real) {
+        return .None
+    }
+    let rel: str = std.path.relative_in(flavor, root_real, abs_path)
+    if rel.is_empty() || rel == "." {
+        return .None
+    }
+    let clean: str = if flavor is .Windows { rel.replace("\\", "/") } else { rel }
+    if !is_safe_rel_path(clean) {
+        return .None
+    }
+    .Some(clean)
+}

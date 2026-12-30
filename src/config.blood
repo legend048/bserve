@@ -1,0 +1,102 @@
+/// Runtime configuration and IPv4 address parsing for bserve.
+namespace bserve
+
+/// Semantic version reported by `--version`, startup banner, and headers.
+pub const VERSION: str = "0.1.0"
+
+/// Default TCP port when `--port` is omitted.
+pub const DEFAULT_PORT: u16 = 8080u16
+
+/// Default bind address when `--host` is omitted (loopback only).
+pub const DEFAULT_HOST: str = "127.0.0.1"
+
+/// Loopback IPv4 address `127.0.0.1` in host byte order.
+pub const LOOPBACK_IP: u32 = 0x7F00_0001u32
+
+/// Validated configuration passed from the CLI parser to the HTTP server.
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub root: str = "."
+    pub root_real: str = ""
+    pub host: str = "127.0.0.1"
+    pub bind_ip: u32 = 0x7F00_0001u32
+    pub port: u16 = 8080u16
+    pub watch: bool = false
+    pub open: bool = false
+    pub spa: bool = false
+    pub list: bool = false
+    pub quiet: bool = false
+    pub no_color: bool = false
+}
+
+/// Returns a default loopback configuration serving the current working directory.
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+/// Returns `true` when `bind_ip` is not in the IPv4 loopback range (`127.0.0.0/8`).
+pub fn is_loopback_ip(ip: u32) -> bool {
+    ((ip >> 24u32) & 0xFFu32) == 127u32
+}
+
+/// Returns `true` when the server is exposed beyond the local loopback interface.
+pub fn Config.is_network_exposed(cfg: Config) -> bool {
+    !is_loopback_ip(cfg.bind_ip)
+}
+
+/// Parses an IPv4 dotted-quad or `"localhost"` into a host-byte-order `u32`.
+/// Rejects leading zeros, out-of-range octets, extra dots, and non-digit bytes.
+pub fn parse_ipv4_host(raw: str) -> Option<u32> {
+    if raw.is_empty() {
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(raw, "localhost") {
+        return .Some(LOOPBACK_IP)
+    }
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let parts: u64 = 0u64
+    let ip: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        if parts >= 4u64 {
+            return .None
+        }
+        let start: u64 = i
+        let val: u32 = 0u32
+        while i < n && bytes[i] != '.' {
+            let b: u8 = bytes[i]
+            if b < '0' || b > '9' {
+                return .None
+            }
+            if i == start + 1u64 && bytes[start] == '0' {
+                return .None
+            }
+            if i - start >= 3u64 {
+                return .None
+            }
+            val = val * 10u32 + (b - '0').to_u32()
+            i += 1u64
+        }
+        if i == start || val > 255u32 {
+            return .None
+        }
+        ip = (ip << 8u32) | val
+        parts += 1u64
+        if i < n {
+            if bytes[i] != '.' {
+                return .None
+            }
+            i += 1u64
+            if i == n {
+                return .None
+            }
+        }
+    }
+    if parts == 4u64 { .Some(ip) } else { .None }
+}
+
+/// Returns the browser-friendly URL string for displaying and opening the server.
+pub fn Config.display_url(cfg: Config, bound_port: u16) -> str {
+    "http://${cfg.host}:$bound_port"
+}

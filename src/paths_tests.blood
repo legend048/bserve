@@ -1,0 +1,100 @@
+/// Unit and security regression tests for URL decoding, normalization, traversal, and symlinks.
+namespace bserve
+
+test "paths valid decoding and normalization" {
+    assert validate_request_target("/") == .Ok { rel: "", trailing_slash: true, query: "" }
+    assert validate_request_target("/index.html") == .Ok { rel: "index.html", trailing_slash: false, query: "" }
+    assert validate_request_target("/sub/") == .Ok { rel: "sub", trailing_slash: true, query: "" }
+    assert validate_request_target("/hello%20world%20(1).txt") == .Ok { rel: "hello world (1).txt", trailing_slash: false, query: "" }
+    assert validate_request_target("/a+b.txt") == .Ok { rel: "a+b.txt", trailing_slash: false, query: "" }
+    assert validate_request_target("/caf%C3%A9.html?v=2") == .Ok { rel: "café.html", trailing_slash: false, query: "?v=2" }
+    assert validate_request_target("/./a/./b.css") == .Ok { rel: "a/b.css", trailing_slash: false, query: "" }
+    assert validate_request_target("//a///b.js") == .Ok { rel: "a/b.js", trailing_slash: false, query: "" }
+}
+
+test "paths reject malformed inputs and control bytes" {
+    assert validate_request_target("index.html") is .BadRequest
+    assert validate_request_target("/a\\b") is .BadRequest
+    assert validate_request_target("/a#frag") is .BadRequest
+    assert validate_request_target("/bad%ZZ.txt") is .BadRequest
+    assert validate_request_target("/trunc%2") is .BadRequest
+    assert validate_request_target("/nul%00.txt") is .BadRequest
+    assert validate_request_target("/ctrl%0A.txt") is .BadRequest
+    assert validate_request_target("/ctrl%1F.txt") is .BadRequest
+}
+
+test "paths block traversal attacks" {
+    let attacks: Vec<str> = [
+        "/../etc/passwd",
+        "/..",
+        "/a/../../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/%2E%2E/etc/passwd",
+        "/sub/%2e%2e/file.txt",
+        "/..%2fetc/passwd",
+        "/a/b%5cc.txt",
+        "/%2e%2e%2fsecret",
+    ]
+    for target in attacks {
+        assert validate_request_target(target) is .Blocked
+    }
+}
+
+test "paths block hidden dotfiles and sensitive keys" {
+    let sensitive: Vec<str> = [
+        "/.env",
+        "/.env.local",
+        "/.git/config",
+        "/sub/.htaccess",
+        "/.DS_Store",
+        "/.ssh/config",
+        "/id_rsa",
+        "/keys/id_ed25519",
+        "/cert.pem",
+        "/private.key",
+        "/bundle.p12",
+        "/store.pfx",
+        "/vault.kdbx",
+        "/etc/passwd",
+        "/etc/shadow",
+    ]
+    for target in sensitive {
+        assert validate_request_target(target) is .Blocked
+    }
+}
+
+test "paths property-like fuzz never returns traversal or sensitive segments" (seed: u64) {
+    let parts: Vec<str> = ["a", "b", "..", ".", "%2e%2e", "%2f", "%5c", "%00", ".env", ".git", "file.key", "ok.html", "x%20y"]
+    let n: u64 = parts.len()
+    let rng: u64 = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    let checked_ok: u64 = 0u64
+    for _i in 0u64..150u64 {
+        let target: str = ""
+        let segs: u64 = (rng % 4u64) + 1u64
+        for _j in 0u64..segs {
+            rng = std.u64.wrapping_add(std.u64.wrapping_mul(rng, 6364136223846793005u64), 1442695040888963407u64)
+            let idx: u64 = rng % n
+            target.push("/")
+            target.push(parts[idx])
+        }
+        if validate_request_target(target) is .Ok { rel, .. } {
+            checked_ok += 1u64
+            assert is_safe_rel_path(rel)
+            assert !rel.starts_with("/")
+            assert !rel.contains("..")
+            assert !rel.contains("\\")
+        }
+    }
+    assert checked_ok > 0u64
+}
+
+test "format_bytes and format_duration_ms" {
+    assert format_bytes(0u64) == "0 B"
+    assert format_bytes(512u64) == "512 B"
+    assert format_bytes(1024u64) == "1.0 KB"
+    assert format_bytes(1536u64) == "1.5 KB"
+    assert format_bytes(1_048_576u64) == "1.0 MB"
+    assert format_duration_ms(0u64) == "0.0ms"
+    assert format_duration_ms(400_000u64) == "0.4ms"
+    assert format_duration_ms(12_300_000u64) == "12.3ms"
+}

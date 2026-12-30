@@ -1,0 +1,30 @@
+/// Entry point for the `bserve` CLI executable.
+namespace bserve
+
+/// Parses CLI arguments and runs the bserve development server.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args: Vec<str> = std.os.args()
+        let action: CliAction = parse_args(args.view_of()) catch {
+            err => {
+                std.sys.Stdio.eprintln("bserve: ${err.message()}")
+                return EXIT_USAGE
+            }
+        }
+        match move action {
+            .Help => {
+                std.sys.Stdio.write_out(help_text()) catch {
+                    std.sys.IoError { .. } => return EXIT_RUNTIME
+                }
+                EXIT_OK
+            }
+            .Version => {
+                std.sys.Stdio.write_out(version_text()) catch {
+                    std.sys.IoError { .. } => return EXIT_RUNTIME
+                }
+                EXIT_OK
+            }
+            .Run(cfg) => run_server(mut cfg)
+        }
+    }
+}

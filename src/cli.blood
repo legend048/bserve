@@ -1,0 +1,230 @@
+/// Command-line argument parser, help text, and version string for bserve.
+namespace bserve
+
+/// Parsed outcome of invoking `bserve` with CLI arguments.
+@derive(std.Eq, std.Show)
+pub enum CliAction {
+    Run(Config)
+    Help
+    Version
+}
+
+/// Parses a decimal port string strictly into `u16` (`0..=65535`).
+pub fn parse_port(raw: str) -> u16 fails { CliError } {
+    if raw.is_empty() {
+        fail .InvalidPort { raw: raw.clone() }
+    }
+    let bytes: [u8] = raw
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b < '0' || b > '9' {
+            fail .InvalidPort { raw: raw.clone() }
+        }
+    }
+    let val: u64 = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => fail .InvalidPort { raw: raw.clone() }
+        std.Overflow {} => fail .InvalidPort { raw: raw.clone() }
+    }
+    if val > 65535u64 {
+        fail .InvalidPort { raw: raw.clone() }
+    }
+    val.to_u16()
+}
+
+priv fn apply_host(mut cfg: Config, raw: str) fails { CliError } {
+    let .Some(ip) = parse_ipv4_host(raw) else {
+        fail .InvalidHost { raw: raw.clone() }
+    }
+    cfg.host = raw.clone()
+    cfg.bind_ip = ip
+}
+
+priv fn apply_bool_short_flag(mut cfg: Config, ch: u8) -> Option<CliAction> fails { CliError } {
+    match ch {
+        'w' => {
+            cfg.watch = true
+            .None
+        }
+        'o' => {
+            cfg.open = true
+            .None
+        }
+        'q' => {
+            cfg.quiet = true
+            .None
+        }
+        'h' => .Some(.Help)
+        'v' => .Some(.Version)
+        _ => {
+            let flag: str = "-"
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_str("-")
+            b.push_byte(ch)
+            flag = b.to_str() ?? "-?"
+            fail .UnknownFlag { flag }
+        }
+    }
+}
+
+/// Parses command-line arguments (without argv[0], matching `std.os.args()`).
+pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
+    let cfg: Config = Config.default()
+    let saw_dir: bool = false
+    let after_ddash: bool = false
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+
+    while i < n {
+        let arg: str = args[i]
+        if after_ddash {
+            if saw_dir {
+                fail .UnexpectedArg { arg: arg.clone() }
+            }
+            cfg.root = arg.clone()
+            saw_dir = true
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            after_ddash = true
+            i += 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        }
+        if arg == "-v" || arg == "--version" {
+            return .Version
+        }
+        if arg == "-w" || arg == "--watch" {
+            cfg.watch = true
+            i += 1u64
+            continue
+        }
+        if arg == "-o" || arg == "--open" {
+            cfg.open = true
+            i += 1u64
+            continue
+        }
+        if arg == "--spa" {
+            cfg.spa = true
+            i += 1u64
+            continue
+        }
+        if arg == "--list" {
+            cfg.list = true
+            i += 1u64
+            continue
+        }
+        if arg == "-q" || arg == "--quiet" {
+            cfg.quiet = true
+            i += 1u64
+            continue
+        }
+        if arg == "--no-color" {
+            cfg.no_color = true
+            i += 1u64
+            continue
+        }
+        if arg == "-p" || arg == "--port" {
+            if i + 1u64 >= n {
+                fail .MissingValue { flag: arg.clone() }
+            }
+            cfg.port = parse_port(args[i + 1u64])?
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--port=") {
+            let val: str = arg[7u64..arg.len()].clone()
+            cfg.port = parse_port(val)?
+            i += 1u64
+            continue
+        }
+        if arg == "-H" || arg == "--host" {
+            if i + 1u64 >= n {
+                fail .MissingValue { flag: arg.clone() }
+            }
+            apply_host(mut cfg, args[i + 1u64])?
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--host=") {
+            let val: str = arg[7u64..arg.len()].clone()
+            apply_host(mut cfg, val)?
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-p") && arg.len() > 2u64 {
+            let val: str = arg[2u64..arg.len()].clone()
+            cfg.port = parse_port(val)?
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-H") && arg.len() > 2u64 {
+            let val: str = arg[2u64..arg.len()].clone()
+            apply_host(mut cfg, val)?
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("--") {
+            fail .UnknownFlag { flag: arg.clone() }
+        }
+        if arg.starts_with("-") && arg.len() > 1u64 {
+            let bytes: [u8] = arg
+            let j: u64 = 1u64
+            while j < bytes.len() {
+                let ch: u8 = bytes[j]
+                if ch == 'p' {
+                    if j + 1u64 < bytes.len() {
+                        let rest: str = arg[(j + 1u64)..arg.len()].clone()
+                        cfg.port = parse_port(rest)?
+                    } else {
+                        if i + 1u64 >= n {
+                            fail .MissingValue { flag: "-p" }
+                        }
+                        cfg.port = parse_port(args[i + 1u64])?
+                        i += 1u64
+                    }
+                    break
+                }
+                if ch == 'H' {
+                    if j + 1u64 < bytes.len() {
+                        let rest: str = arg[(j + 1u64)..arg.len()].clone()
+                        apply_host(mut cfg, rest)?
+                    } else {
+                        if i + 1u64 >= n {
+                            fail .MissingValue { flag: "-H" }
+                        }
+                        apply_host(mut cfg, args[i + 1u64])?
+                        i += 1u64
+                    }
+                    break
+                }
+                if apply_bool_short_flag(mut cfg, ch)? is .Some(action) {
+                    return action
+                }
+                j += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        if saw_dir {
+            fail .UnexpectedArg { arg: arg.clone() }
+        }
+        cfg.root = arg.clone()
+        saw_dir = true
+        i += 1u64
+    }
+
+    .Run(move cfg)
+}
+
+/// Returns the formatted `--help` usage output.
+pub fn help_text() -> str {
+    "bserve v$VERSION — A lightweight development server, built in Blood.\n\nUSAGE:\n  bserve [DIR] [OPTIONS]\n\nARGS:\n  [DIR]               Directory to serve (default: .)\n\nOPTIONS:\n  -p, --port <PORT>   Server port (default: 8080)\n  -H, --host <HOST>   Bind address (default: 127.0.0.1)\n  -w, --watch         Enable live reload via Server-Sent Events\n  -o, --open          Open default browser on startup\n      --spa           Enable SPA fallback to index.html\n      --list          Enable HTML directory listing\n  -q, --quiet         Disable request logs\n      --no-color      Disable ANSI terminal colors\n  -h, --help          Display this help message\n  -v, --version       Display version information\n\nEXAMPLES:\n  bserve\n  bserve ./public\n  bserve ./dist --port 3000 --spa\n  bserve ./public --watch --open\n  bserve ./public --host 0.0.0.0 --list\n"
+}
+
+/// Returns the formatted `--version` output.
+pub fn version_text() -> str {
+    "bserve $VERSION\n"
+}

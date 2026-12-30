@@ -1,0 +1,75 @@
+/// Recursive filesystem watcher wrapper over Blood's official `watch` package.
+namespace bserve
+
+/// Default debounce / coalescing window in milliseconds for filesystem events.
+pub const WATCH_COALESCE_MS: u64 = 80u64
+
+/// Builds the `watch.Config` used by `bserve --watch`, ignoring VCS, dependency, and editor temp files.
+pub fn watcher_config() -> watch.Config {
+    let ignore: Vec<str> = [
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".DS_Store",
+        "target",
+        "*.swp",
+        "*.swo",
+        "*.tmp",
+        "*~",
+    ]
+    watch.Config {
+        ignore,
+        coalesce_ms: WATCH_COALESCE_MS,
+        gitignore: false,
+    }
+}
+
+/// Opens a recursive watcher attached to `root_real`, or returns `.None` if unsupported or failed.
+pub fn open_watcher(root_real: str) -> Option<watch.Watch> needs { std.sys.Fs } {
+    let w: watch.Watch = watch.Watch.open(watcher_config()) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    match w.attach(root_real) {
+        .Some(_) => .Some(move w)
+        .None => {
+            w.close()
+            .None
+        }
+    }
+}
+
+/// Non-blockingly drains coalesced filesystem events and returns unique safe root-relative paths.
+/// Handles watcher overflow by rescanning and signaling a reload on `"."`.
+pub fn poll_watcher_changes(
+    mut w: watch.Watch,
+    root_real: str,
+) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let events: Vec<watch.Event> = []
+    w.next_batch(mut events, 0u64) catch {
+        std.sys.IoError { .. } => return []
+    }
+
+    let overflows: Vec<watch.Overflow> = []
+    let overflow_count: u64 = w.take_overflow(mut overflows)
+    if overflow_count > 0u64 {
+        let _ = w.rescan()
+    }
+
+    let changed: Vec<str> = []
+    let seen: std.Set<str> = std.Set.new()
+    for ev in events {
+        if relative_display_path(root_real, ev.path) is .Some(rel) {
+            if seen.insert(rel.clone()) {
+                changed.push(move rel)
+            }
+        }
+    }
+    if changed.is_empty() && overflow_count > 0u64 {
+        changed.push(".")
+    }
+    changed
+}

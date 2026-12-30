@@ -1,0 +1,498 @@
+/// End-to-end tests for static serving, HEAD, binary, listing, SPA, live reload, and shutdown.
+namespace bserve
+
+priv fn make_test_cfg(root_real: str, watch: bool = false, spa: bool = false, list: bool = false) -> Config {
+    Config {
+        root: root_real.clone(),
+        root_real: root_real.clone(),
+        host: "127.0.0.1",
+        bind_ip: LOOPBACK_IP,
+        port: 0u16,
+        watch,
+        open: false,
+        spa,
+        list,
+        quiet: true,
+        no_color: true,
+    }
+}
+
+priv fn test_req(raw: str) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65_536u64) {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx)
+        _ => {
+            assert false
+            let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sp = std.bytes.Span { off: 0u32, len: 0u32 }
+            let head = http.RequestHead {
+                method: .Get,
+                target: sp,
+                path_len: 0u32,
+                minor: 1u8,
+                headers: sp,
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: false,
+            }
+            http.Request.from_wire(http.WireRequest { head, body: sp }, move empty_rx)
+        }
+    }
+}
+
+priv fn reply_body_str(resp: http.Response) -> str {
+    std.text.from_utf8_slice(resp.body.as_bytes()) ?? ""
+}
+
+test "static serving handles index, assets, binary, empty, URL-encoded, HEAD, and 404" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("bserve-static")?
+    defer { tmp.close() ?? () }
+    let root = std.sys.Fs.resolve(tmp.path())?
+
+    std.sys.Fs.write(tmp.join("index.html"), std.bytes.of_str("<!doctype html><html><body><h1>Hello</h1></body></html>"))?
+    std.sys.Fs.write(tmp.join("style.css"), std.bytes.of_str("body{color:red}"))?
+    std.sys.Fs.write(tmp.join("empty.txt"), [])?
+    std.sys.Fs.write(tmp.join("hello world.txt"), std.bytes.of_str("space ok"))?
+    std.sys.Fs.write(tmp.join(".env"), std.bytes.of_str("SECRET=123"))?
+    std.sys.Fs.write(tmp.join("server.key"), std.bytes.of_str("PRIVATE KEY"))?
+    let bin: Vec<u8> = []
+    for i in 0u64..256u64 {
+        bin.push(i.to_u8())
+    }
+    std.sys.Fs.write(tmp.join("allbytes.bin"), bin)?
+
+    std.sys.Fs.create_dir(tmp.join("sub"))?
+    std.sys.Fs.write(tmp.join("sub/index.html"), std.bytes.of_str("<html><body>Sub</body></html>"))?
+
+    let cfg = make_test_cfg(root)
+
+    // GET /
+    let .Reply(r_idx) = route_request(cfg, test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_idx.status == 200u16
+    assert r_idx.content_type.starts_with("text/html")
+    assert reply_body_str(r_idx).contains("<h1>Hello</h1>")
+
+    // GET /style.css
+    let .Reply(r_css) = route_request(cfg, test_req("GET /style.css HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_css.status == 200u16
+    assert r_css.content_type.starts_with("text/css")
+    assert reply_body_str(r_css) == "body{color:red}"
+
+    // GET empty file
+    let .Reply(r_empty) = route_request(cfg, test_req("GET /empty.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_empty.status == 200u16
+    assert r_empty.body.len() == 0u64
+
+    // GET binary file round-trips all 256 byte values
+    let .Reply(r_bin) = route_request(cfg, test_req("GET /allbytes.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_bin.status == 200u16
+    assert r_bin.body.len() == 256u64
+    let got_bin = r_bin.body.as_bytes()
+    for i in 0u64..256u64 {
+        assert got_bin[i] == i.to_u8()
+    }
+
+    // URL-encoded filename
+    let .Reply(r_enc) = route_request(cfg, test_req("GET /hello%20world.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_enc.status == 200u16
+    assert reply_body_str(r_enc) == "space ok"
+
+    // HEAD returns sized empty body matching GET length
+    let .Reply(r_head) = route_request(cfg, test_req("HEAD /style.css HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_head.status == 200u16
+    assert r_head.body is .SizedEmpty(15u64)
+
+    // Subdirectory redirect without trailing slash, then index resolution with trailing slash
+    let .Reply(r_redir) = route_request(cfg, test_req("GET /sub HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_redir.status == 308u16
+    let .Reply(r_sub) = route_request(cfg, test_req("GET /sub/ HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_sub.status == 200u16
+    assert reply_body_str(r_sub).contains("Sub")
+
+    // Hidden & sensitive files blocked
+    let .Reply(r_env) = route_request(cfg, test_req("GET /.env HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_env.status == 404u16
+    let .Reply(r_key) = route_request(cfg, test_req("GET /server.key HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_key.status == 404u16
+
+    // Method not allowed
+    let .Reply(r_post) = route_request(cfg, test_req("POST /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_post.status == 405u16
+    assert r_post.headers.contains("Allow: GET, HEAD")
+
+    // Custom 404.html
+    std.sys.Fs.write(tmp.join("404.html"), std.bytes.of_str("<h1>Custom Missing</h1>"))?
+    let .Reply(r_404) = route_request(cfg, test_req("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_404.status == 404u16
+    assert reply_body_str(r_404).contains("Custom Missing")
+    }
+}
+
+test "directory listing escapes HTML and hides dotfiles" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("bserve-list")?
+    defer { tmp.close() ?? () }
+    let root = std.sys.Fs.resolve(tmp.path())?
+
+    std.sys.Fs.write(tmp.join("alpha.txt"), std.bytes.of_str("hello"))?
+    std.sys.Fs.write(tmp.join(".hidden"), std.bytes.of_str("secret"))?
+    std.sys.Fs.write(tmp.join("<img src=x onerror=alert(1)>.txt"), std.bytes.of_str("xss"))?
+    std.sys.Fs.create_dir(tmp.join("docs"))?
+
+    // Listing disabled -> 404
+    let cfg_off = make_test_cfg(root, false, false, false)
+    let .Reply(r_off) = route_request(cfg_off, test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_off.status == 404u16
+
+    // Listing enabled -> 200 with escaped HTML, dark mode CSS, no dotfiles
+    let cfg_on = make_test_cfg(root, false, false, true)
+    let .Reply(r_on) = route_request(cfg_on, test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_on.status == 200u16
+    let body = reply_body_str(r_on)
+    assert body.contains("alpha.txt")
+    assert body.contains("docs/")
+    assert body.contains("prefers-color-scheme:dark")
+    assert !body.contains(".hidden")
+    assert !body.contains("<img src=x onerror=alert(1)>")
+    assert body.contains("&lt;img src=x onerror=alert(1)&gt;.txt")
+    }
+}
+
+test "spa fallback serves index for routes but 404 for missing assets" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("bserve-spa")?
+    defer { tmp.close() ?? () }
+    let root = std.sys.Fs.resolve(tmp.path())?
+
+    std.sys.Fs.write(tmp.join("index.html"), std.bytes.of_str("<html><body>SPA Root</body></html>"))?
+    std.sys.Fs.write(tmp.join("app.js"), std.bytes.of_str("console.log(1)"))?
+    let cfg = make_test_cfg(root, false, true, false)
+
+    // Client route falls back to index.html
+    let .Reply(r_route) = route_request(cfg, test_req("GET /users/42/profile HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\n\r\n")) else { assert false; return }
+    assert r_route.status == 200u16
+    assert reply_body_str(r_route).contains("SPA Root")
+
+    // Existing JS is served normally
+    let .Reply(r_js) = route_request(cfg, test_req("GET /app.js HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_js.status == 200u16
+    assert reply_body_str(r_js) == "console.log(1)"
+
+    // Missing JS/CSS/PNG return 404
+    let .Reply(r_mjs) = route_request(cfg, test_req("GET /missing.js HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_mjs.status == 404u16
+    let .Reply(r_mcss) = route_request(cfg, test_req("GET /missing.css HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_mcss.status == 404u16
+    let .Reply(r_mpng) = route_request(cfg, test_req("GET /logo.png HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_mpng.status == 404u16
+    }
+}
+
+test "live reload injects script into HTML only and leaves disk untouched" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("bserve-reload")?
+    defer { tmp.close() ?? () }
+    let root = std.sys.Fs.resolve(tmp.path())?
+    let orig = "<!doctype html><html><body><p>Hi</p></body></html>"
+
+    std.sys.Fs.write(tmp.join("index.html"), std.bytes.of_str(orig))?
+    std.sys.Fs.write(tmp.join("app.js"), std.bytes.of_str("export default 1"))?
+    let cfg = make_test_cfg(root, true, false, false)
+
+    let .Reply(r_html) = route_request(cfg, test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_html.status == 200u16
+    let body = reply_body_str(r_html)
+    assert body.contains(RELOAD_SSE_PATH)
+    assert body.contains("EventSource")
+    assert r_html.body.len() > orig.len()
+
+    // Disk file is completely unmodified
+    let disk = std.sys.Fs.read_text(tmp.join("index.html"))?
+    assert disk == orig
+
+    // Non-HTML file is not injected
+    let .Reply(r_js) = route_request(cfg, test_req("GET /app.js HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+    assert r_js.status == 200u16
+    assert reply_body_str(r_js) == "export default 1"
+
+    // SSE endpoint returns Outcome.Sse
+    let out_sse = route_request(cfg, test_req("GET /__bserve/events HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    assert out_sse is .Sse { .. }
+    }
+}
+
+@target(os: "linux")
+test "symlink escape and dotfile symlink targets are blocked" {
+    provide { std.sys.Host } {
+        let outer = std.r#test.TempDir.with_prefix("bserve-sym-outer")?
+        defer { outer.close() ?? () }
+        let root_tmp = std.r#test.TempDir.with_prefix("bserve-sym-root")?
+        defer { root_tmp.close() ?? () }
+        let root = std.sys.Fs.resolve(root_tmp.path())?
+
+        let secret_path = outer.join("secret.txt")?
+        std.sys.Fs.write(secret_path, std.bytes.of_str("TOP_SECRET"))?
+        std.sys.Fs.write(root_tmp.join(".env")?, std.bytes.of_str("DB_PASS=nope"))?
+        std.sys.Fs.write(root_tmp.join("real.txt")?, std.bytes.of_str("safe target"))?
+
+        std.sys.Fs.symlink(secret_path, root_tmp.join("escape.txt")?)?
+        std.sys.Fs.symlink(root_tmp.join(".env")?, root_tmp.join("sneaky.txt")?)?
+        std.sys.Fs.symlink(root_tmp.join("real.txt")?, root_tmp.join("alias.txt")?)?
+
+        let cfg = make_test_cfg(root)
+
+        let .Reply(r_esc) = route_request(cfg, test_req("GET /escape.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+        assert r_esc.status == 404u16
+
+        let .Reply(r_dot) = route_request(cfg, test_req("GET /sneaky.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+        assert r_dot.status == 404u16
+
+        let .Reply(r_ok) = route_request(cfg, test_req("GET /alias.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")) else { assert false; return }
+        assert r_ok.status == 200u16
+        assert reply_body_str(r_ok) == "safe target"
+    }
+}
+
+test "large files stream over 1 MiB via Outcome.Pull with exact HEAD parity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bserve-stream")?
+        defer { tmp.close() ?? () }
+        let root = std.sys.Fs.resolve(tmp.path())?
+
+        let total: u64 = 1_310_720u64
+        let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+        for i in 0u64..total {
+            payload.push_byte((i % 251u64).to_u8())
+        }
+        let expected: Vec<u8> = std.bytes.Bytes.into_vec(move payload)
+        std.sys.Fs.write(tmp.join("large.bin"), expected)?
+
+        let cfg = make_test_cfg(root)
+        let colors = Colors { enabled: false }
+        provide { http.SseHub.None, BserveExchange(cfg, colors) } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let r_get: http.TestRes = srv.get("/large.bin")
+            assert r_get.status == 200u16
+            assert r_get.body.len() == total
+            for i in 0u64..total {
+                if i % 4096u64 == 0u64 || i == total - 1u64 {
+                    assert r_get.body[i] == (i % 251u64).to_u8()
+                }
+            }
+
+            let r_head: http.TestRes = srv.call(http.TestReq.head("/large.bin"))
+            assert r_head.status == 200u16
+            assert r_head.body.len() == 0u64
+            assert r_head.header("content-length") == .Some("1310720")
+        }
+    }
+}
+
+@target(os: "linux")
+test "watcher detects file changes, ignores .git, and publishes SSE reload frames" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bserve-watch")?
+        defer { tmp.close() ?? () }
+        let root = std.sys.Fs.resolve(tmp.path())?
+
+        std.sys.Fs.create_dir(tmp.join(".git"))?
+        std.sys.Fs.write(tmp.join("index.html"), std.bytes.of_str("<h1>v1</h1>"))?
+
+        let .Some(w) = open_watcher(root) else { assert false; return }
+        let w_shared: std.sync.Shared<std.sync.Mutex<WatchState>> = std.sync.Shared.new_mutex<WatchState>(WatchState { watcher: .Some(move w), seq: 0u64 })
+        defer {
+            std.sync.Shared.release_with<std.sync.Mutex<WatchState>>(move w_shared, |move m: std.sync.Mutex<WatchState>| {
+                let WatchState { watcher: leftover, seq: _ } = std.sync.Mutex.into_inner<WatchState>(move m)
+                match move leftover { .Some(ow) => ow.close(), .None => {} }
+            })
+        }
+
+        let cfg = make_test_cfg(root, true, false, false)
+        let colors = Colors { enabled: false }
+        let conn = http.ConnId { slot: 0u32, gen: 1u32 }
+
+        provide {
+            http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 16u64, max_topics: 4u64, max_topics_per_conn: 4u64 })
+            WatchTicker(cfg, colors, w_shared)
+        } {
+            assert http.SseHub.subscribe(conn, RELOAD_TOPIC)
+            assert http.SseHub.subscriber_count(RELOAD_TOPIC) == 1u64
+
+            std.sys.Fs.write(tmp.join(".git/ignored"), std.bytes.of_str("noise"))?
+            std.sys.Fs.write(tmp.join("index.html"), std.bytes.of_str("<h1>v2</h1>"))?
+
+            let got_reload: bool = false
+            let attempts: u64 = 0u64
+            while attempts < 20u64 && !got_reload {
+                let sc = std.sys.command("sleep")
+                std.sys.arg(mut sc, "0.05")
+                let _ = std.sys.Process.run(sc)?
+                let _ = http.Ticker.on_tick(0u64)
+                let drained = http.SseHub.drain_pending()
+                for ev in drained {
+                    if ev.frame.event == "reload" {
+                        assert !ev.frame.data.contains(".git")
+                        got_reload = true
+                    }
+                }
+                attempts += 1u64
+            }
+            assert got_reload
+
+            http.SseHub.unsubscribe_all(conn)
+            assert http.SseHub.subscriber_count(RELOAD_TOPIC) == 0u64
+        }
+    }
+}
+
+priv layer ShutdownAfterN(handle: http.ServerHandle, target: u64): http.Exchange needs { http.Exchange } {
+    let closed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        http.Exchange.check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        http.Exchange.handle(meta, mut req, body)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        http.Exchange.on_send(meta, mut head)
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        http.Exchange.pull(meta, flight, mut out)
+    }
+
+    fn pipe_chunk(meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        http.Exchange.pipe_chunk(meta, flight, chunk, done, mut out)
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        http.Exchange.on_upgrade(meta, flight, move detached)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        http.Exchange.on_close(meta, reason)
+        let prev: u64 = closed.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if prev + 1u64 >= target {
+            handle.shutdown()
+        }
+    }
+}
+
+priv fn read_wire_reply(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out.len() < 8192u64 {
+        let n: u64 = std.sys.Net.recv(fd, mut out)?
+        if n == 0u64 { break }
+    }
+    std.bytes.to_str(out)?
+}
+
+test "real TCP server handles concurrent requests and shuts down gracefully" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bserve-tcp")?
+        defer { tmp.close() ?? () }
+        let root = std.sys.Fs.resolve(tmp.path())?
+
+        std.sys.Fs.write(tmp.join("index.html")?, std.bytes.of_str("<h1>Home</h1>"))?
+        std.sys.Fs.write(tmp.join("style.css")?, std.bytes.of_str("body{margin:0}"))?
+
+        let cfg = make_test_cfg(root)
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig {
+            addr: LOOPBACK_IP,
+            port: 0u16,
+            drain_ms: 200u64,
+        })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let srv_slot: Option<http.BoundServer> = .Some(move srv)
+        defer {
+            match move srv_slot { .Some(s) => s.close(), .None => {} }
+        }
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK_IP), port)
+
+        let reqs: Vec<str> = [
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /style.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "HEAD /style.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /style.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "HEAD /style.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        ]
+
+        let c0: std.os.Fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c0)
+        let c1: std.os.Fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        let c2: std.os.Fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        let c3: std.os.Fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c3)
+        let c4: std.os.Fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c4)
+        let c5: std.os.Fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c5)
+        let c6: std.os.Fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c6)
+        let c7: std.os.Fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c7)
+
+        let _ = std.sys.Net.send(c0, reqs[0u64])?
+        let _ = std.sys.Net.send(c1, reqs[1u64])?
+        let _ = std.sys.Net.send(c2, reqs[2u64])?
+        let _ = std.sys.Net.send(c3, reqs[3u64])?
+        let _ = std.sys.Net.send(c4, reqs[4u64])?
+        let _ = std.sys.Net.send(c5, reqs[5u64])?
+        let _ = std.sys.Net.send(c6, reqs[6u64])?
+        let _ = std.sys.Net.send(c7, reqs[7u64])?
+
+        let h_wrap: http.ServerHandle = handle.share()
+        defer h_wrap.release()
+
+        provide {
+            http.SseHub.None
+            http.Ticker.None
+            http.WorkerLane.None
+            http.PipeLane.None
+            BserveExchange(cfg, Colors { enabled: false })
+            ShutdownAfterN(h_wrap, 8u64)
+        } {
+            let taken_srv: Option<http.BoundServer> = std.mem.replace<Option<http.BoundServer>>(mut srv_slot, .None)
+            let .Some(s) = move taken_srv else { assert false; return }
+            s.run()?
+        }
+
+        assert handle.is_done()
+        assert !handle.is_ready()
+
+        let r0: str = read_wire_reply(c0)?
+        let r1: str = read_wire_reply(c1)?
+        let r2: str = read_wire_reply(c2)?
+        let r3: str = read_wire_reply(c3)?
+        let r4: str = read_wire_reply(c4)?
+        let r5: str = read_wire_reply(c5)?
+        let r6: str = read_wire_reply(c6)?
+        let r7: str = read_wire_reply(c7)?
+
+        assert r0.contains("HTTP/1.1 200 OK") && r0.contains("<h1>Home</h1>")
+        assert r1.contains("HTTP/1.1 200 OK") && r1.contains("body{margin:0}")
+        assert r2.contains("HTTP/1.1 200 OK") && r2.contains("Content-Length: 14") && !r2.contains("body{margin:0}")
+        assert r3.contains("HTTP/1.1 404 Not Found")
+        assert r4.contains("HTTP/1.1 200 OK") && r4.contains("<h1>Home</h1>")
+        assert r5.contains("HTTP/1.1 200 OK") && r5.contains("body{margin:0}")
+        assert r6.contains("HTTP/1.1 200 OK") && r6.contains("Content-Length: 14") && !r6.contains("body{margin:0}")
+        assert r7.contains("HTTP/1.1 404 Not Found")
+    }
+}

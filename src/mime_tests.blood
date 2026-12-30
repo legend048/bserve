@@ -1,0 +1,38 @@
+/// Unit tests for MIME detection, HTML check, and SPA asset extension classification.
+namespace bserve
+
+test "mime types for common web assets" {
+    assert content_type_for("index.html") == "text/html; charset=utf-8"
+    assert content_type_for("PAGE.HTM") == "text/html; charset=utf-8"
+    assert content_type_for("style.css") == "text/css; charset=utf-8"
+    assert content_type_for("app.js") == "text/javascript; charset=utf-8"
+    assert content_type_for("mod.mjs") == "text/javascript; charset=utf-8"
+    assert content_type_for("data.json") == "application/json; charset=utf-8"
+    assert content_type_for("logo.svg") == "image/svg+xml; charset=utf-8"
+    assert content_type_for("photo.PNG") == "image/png"
+    assert content_type_for("photo.jpg") == "image/jpeg"
+    assert content_type_for("photo.webp") == "image/webp"
+    assert content_type_for("favicon.ico") == "image/x-icon"
+    assert content_type_for("font.woff2") == "font/woff2"
+    assert content_type_for("font.ttf") == "font/ttf"
+    assert content_type_for("app.wasm") == "application/wasm"
+    assert content_type_for("doc.pdf") == "application/pdf"
+    assert content_type_for("notes.txt") == "text/plain; charset=utf-8"
+    assert content_type_for("archive.unknownext") == "application/octet-stream"
+    assert content_type_for("Makefile") == "application/octet-stream"
+}
+
+test "mime helpers for html and spa asset extensions" {
+    assert is_html_content_type("text/html; charset=utf-8")
+    assert is_html_content_type("TEXT/HTML")
+    assert !is_html_content_type("text/plain; charset=utf-8")
+    assert !is_html_content_type("application/json")
+
+    assert has_asset_extension("assets/app.js")
+    assert has_asset_extension("style.css")
+    assert has_asset_extension("img/logo.png")
+    assert has_asset_extension("bundle.js.map")
+    assert !has_asset_extension("users/profile")
+    assert !has_asset_extension("dashboard")
+    assert !has_asset_extension("")
+}

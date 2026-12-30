@@ -1,0 +1,161 @@
+/// Terminal output, ANSI color detection, startup banner, and request/reload logging.
+namespace bserve
+
+/// ANSI escape helpers controlled by `use_color`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Colors {
+    pub enabled: bool = false
+}
+
+/// Detects whether ANSI colors should be enabled for stdout based on CLI flag, `NO_COLOR`, `TERM`,
+/// and whether fd 1 is a TTY.
+pub fn Colors.detect(no_color_flag: bool) -> Colors needs { std.sys.Env, std.sys.Stdio } {
+    if no_color_flag {
+        return Colors { enabled: false }
+    }
+    if std.sys.Env.var("NO_COLOR") is .Some(v) && !v.is_empty() {
+        return Colors { enabled: false }
+    }
+    if std.sys.Env.var("TERM") is .Some(t) && (t == "dumb" || t.is_empty()) {
+        return Colors { enabled: false }
+    }
+    Colors { enabled: std.sys.Stdio.is_tty(1i32) }
+}
+
+priv fn paint(c: Colors, code: str, text: str) -> str {
+    if !c.enabled {
+        return text.clone()
+    }
+    let out: str = "\u{1b}["
+    out.push(code)
+    out.push("m")
+    out.push(text)
+    out.push("\u{1b}[0m")
+    out
+}
+
+priv fn write_stdout_quiet(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(line) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bserve: stdout write error: ${kind.message()}")
+        }
+    }
+}
+
+/// Formats a nanosecond duration as milliseconds with one decimal place (e.g. `0.4ms`, `12.3ms`).
+pub fn format_duration_ms(ns: u64) -> str {
+    let tenths: u64 = (ns + 50_000u64) / 100_000u64
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    "$whole.${frac}ms"
+}
+
+/// Pads `s` on the right with ASCII spaces to at least `width` bytes.
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out: str = std.text.with_capacity(width)
+    out.push(s)
+    let left: u64 = width - s.len()
+    for _i in 0u64..left {
+        out.push(" ")
+    }
+    out
+}
+
+/// Prints the startup banner with resolved URL, root directory, enabled modes, and optional
+/// network-exposure warning.
+pub fn print_banner(cfg: Config, bound_port: u16, colors: Colors, watch_active: bool) needs { std.sys.Stdio } {
+    let url: str = cfg.display_url(bound_port)
+    let out: str = "\n"
+    out.push("  ")
+    out.push(paint(colors, "31;1", "◆ bserve v$VERSION"))
+    out.push("\n\n")
+
+    out.push("  ")
+    out.push(paint(colors, "90", "Local   "))
+    out.push("   ")
+    out.push(paint(colors, "36", url))
+    out.push("\n")
+
+    out.push("  ")
+    out.push(paint(colors, "90", "Root    "))
+    out.push("   ")
+    out.push(cfg.root)
+    out.push("\n")
+
+    if watch_active {
+        out.push("  ")
+        out.push(paint(colors, "90", "Reload  "))
+        out.push("   ")
+        out.push(paint(colors, "36", "enabled"))
+        out.push("\n")
+    }
+    if cfg.spa {
+        out.push("  ")
+        out.push(paint(colors, "90", "SPA     "))
+        out.push("   ")
+        out.push("enabled\n")
+    }
+    if cfg.list {
+        out.push("  ")
+        out.push(paint(colors, "90", "Listing "))
+        out.push("   ")
+        out.push("enabled\n")
+    }
+    if cfg.is_network_exposed() {
+        out.push("\n  ")
+        out.push(paint(colors, "33", "⚠ Warning: server is bound to ${cfg.host} and may be reachable on your network."))
+        out.push("\n")
+    }
+    out.push("\n  Ready to serve.\n  ")
+    out.push(paint(colors, "90", "Press Ctrl+C to stop."))
+    out.push("\n\n")
+    write_stdout_quiet(out)
+}
+
+/// Logs one completed HTTP request with color-coded status code, padded method, path, and actual
+/// measured duration.
+pub fn log_request(
+    quiet: bool,
+    colors: Colors,
+    status: u16,
+    method: str,
+    path: str,
+    elapsed_ns: u64,
+) needs { std.sys.Stdio } {
+    if quiet {
+        return
+    }
+    let status_str: str = "$status"
+    let status_code: str = if status >= 500u16 {
+        "31"
+    } else if status >= 400u16 {
+        "33"
+    } else {
+        "32"
+    }
+    let dur: str = format_duration_ms(elapsed_ns)
+    let line: str = "  "
+    line.push(paint(colors, status_code, status_str))
+    line.push("  ")
+    line.push(pad_right(method, 4u64))
+    line.push("  ")
+    line.push(pad_right(path, 24u64))
+    line.push("  ")
+    line.push(paint(colors, "90", dur))
+    line.push("\n")
+    write_stdout_quiet(line)
+}
+
+/// Logs a filesystem change detected by live-reload mode.
+pub fn log_reload(quiet: bool, colors: Colors, rel_path: str) needs { std.sys.Stdio } {
+    if quiet {
+        return
+    }
+    let line: str = "  "
+    line.push(paint(colors, "36", "↻ File changed: $rel_path"))
+    line.push("\n")
+    write_stdout_quiet(line)
+}

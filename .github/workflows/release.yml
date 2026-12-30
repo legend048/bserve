@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.27"
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            blood_target: linux-x86_64
+            sha256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            blood_target: linux-arm64
+            sha256: ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8
+          - os: macos-15
+            target: macos-arm64
+            blood_target: macos-arm64
+            sha256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang and LLD (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang lld
+          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
+          if [ "${{ matrix.blood_target }}" = "linux-arm64" ]; then
+            echo "BLOOD_CPU=generic" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install pinned Blood compiler
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${{ matrix.blood_target }}.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          dl="${RUNNER_TEMP}/${archive}"
+          tc="${RUNNER_TEMP}/blood-${BLOOD_VERSION}"
+          curl -fsSL --retry 3 -o "$dl" "$url"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ matrix.sha256 }}  $dl" | sha256sum -c -
+          else
+            echo "${{ matrix.sha256 }}  $dl" | shasum -a 256 -c -
+          fi
+          mkdir -p "$tc"
+          tar -xzf "$dl" -C "$tc"
+          rm -f "$dl"
+          echo "$tc" >> "$GITHUB_PATH"
+          echo "BLOOD_DB=${RUNNER_TEMP}/blood-db" >> "$GITHUB_ENV"
+
+      - name: Test and build release archive
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          blood pkg fetch
+          blood test --engine native --all-reaching
+          mkdir -p dist
+          blood build bserve.main --release -o dist/bserve
+          ./dist/bserve --version
+          tar -czf "dist/bserve-${ver}-${{ matrix.target }}.tar.gz" -C dist bserve
+          rm -f dist/bserve
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bserve-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum bserve-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attach to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

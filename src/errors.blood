@@ -1,0 +1,32 @@
+/// Typed errors and process exit codes for bserve.
+namespace bserve
+
+/// Exit code for clean termination, `--help`, and `--version`.
+pub const EXIT_OK: u8 = 0u8
+
+/// Exit code for runtime or startup failures (missing root, bind failure, I/O error).
+pub const EXIT_RUNTIME: u8 = 1u8
+
+/// Exit code for invalid CLI arguments or usage errors.
+pub const EXIT_USAGE: u8 = 2u8
+
+/// CLI parsing and validation errors.
+@derive(std.Eq, std.Show)
+pub enum CliError {
+    UnknownFlag { flag: str }
+    MissingValue { flag: str }
+    InvalidPort { raw: str }
+    InvalidHost { raw: str }
+    UnexpectedArg { arg: str }
+}
+
+/// Returns a concise, user-facing message for a CLI error.
+pub fn CliError.message(err: CliError) -> str {
+    match err {
+        .UnknownFlag { flag } => "unknown option: $flag (try --help)",
+        .MissingValue { flag } => "option requires a value: $flag",
+        .InvalidPort { raw } => "invalid port '$raw': expected an integer from 0 to 65535",
+        .InvalidHost { raw } => "invalid host '$raw': expected 'localhost' or an IPv4 address",
+        .UnexpectedArg { arg } => "unexpected positional argument: $arg (only one directory is supported)",
+    }
+}

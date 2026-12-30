@@ -1,0 +1,124 @@
+/// MIME type detection and asset classification helpers.
+namespace bserve
+
+/// Extracts the lowercased file extension (without leading dot) from a file path.
+/// Returns `""` when the final path segment has no extension or is a bare dotfile like `.env`.
+pub fn path_extension_lower(path: str) -> str {
+    let bytes: [u8] = path
+    let n: u64 = bytes.len()
+    let slash: u64 = 0u64
+    let i: u64 = n
+    while i > 0u64 {
+        let idx: u64 = i - 1u64
+        if bytes[idx] == '/' || bytes[idx] == '\\' {
+            slash = i
+            break
+        }
+        i = idx
+    }
+    let dot: Option<u64> = .None
+    let j: u64 = n
+    while j > slash {
+        let idx: u64 = j - 1u64
+        if bytes[idx] == '.' {
+            if idx > slash {
+                dot = .Some(idx)
+            }
+            break
+        }
+        j = idx
+    }
+    let .Some(d) = dot else { return "" }
+    if d + 1u64 >= n { return "" }
+    std.text.ascii_lower_str(path[(d + 1u64)..n].clone())
+}
+
+/// Decorates textual MIME types with `; charset=utf-8` when no charset parameter is present.
+priv fn decorate_charset(mime: str) -> str {
+    if mime.contains(";") {
+        return mime.clone()
+    }
+    if mime.starts_with("text/")
+        || mime == "application/json"
+        || mime == "application/javascript"
+        || mime == "application/xml"
+        || mime == "application/manifest+json"
+        || mime == "image/svg+xml"
+    {
+        "$mime; charset=utf-8"
+    } else {
+        mime
+    }
+}
+
+/// Returns the HTTP `Content-Type` header value for a relative or absolute file path.
+/// Covers common web development extensions and delegates unknown ones to `std.mime.from_path`.
+pub fn content_type_for(path: str) -> str {
+    let ext: str = path_extension_lower(path)
+    let explicit: Option<str> = match ext {
+        "html" | "htm" => .Some("text/html; charset=utf-8")
+        "css" => .Some("text/css; charset=utf-8")
+        "js" | "mjs" | "cjs" => .Some("text/javascript; charset=utf-8")
+        "json" | "map" => .Some("application/json; charset=utf-8")
+        "webmanifest" => .Some("application/manifest+json; charset=utf-8")
+        "svg" | "svgz" => .Some("image/svg+xml; charset=utf-8")
+        "png" => .Some("image/png")
+        "jpg" | "jpeg" => .Some("image/jpeg")
+        "gif" => .Some("image/gif")
+        "webp" => .Some("image/webp")
+        "avif" => .Some("image/avif")
+        "ico" => .Some("image/x-icon")
+        "bmp" => .Some("image/bmp")
+        "woff" => .Some("font/woff")
+        "woff2" => .Some("font/woff2")
+        "ttf" => .Some("font/ttf")
+        "otf" => .Some("font/otf")
+        "eot" => .Some("application/vnd.ms-fontobject")
+        "wasm" => .Some("application/wasm")
+        "xml" => .Some("application/xml; charset=utf-8")
+        "txt" | "log" | "env" => .Some("text/plain; charset=utf-8")
+        "md" | "markdown" => .Some("text/markdown; charset=utf-8")
+        "csv" => .Some("text/csv; charset=utf-8")
+        "pdf" => .Some("application/pdf")
+        "mp4" | "m4v" => .Some("video/mp4")
+        "webm" => .Some("video/webm")
+        "ogv" => .Some("video/ogg")
+        "ogg" | "oga" => .Some("audio/ogg")
+        "mp3" => .Some("audio/mpeg")
+        "wav" => .Some("audio/wav")
+        "flac" => .Some("audio/flac")
+        "zip" => .Some("application/zip")
+        _ => .None
+    }
+    if explicit is .Some(ct) {
+        return ct
+    }
+    match std.mime.from_path(path) {
+        .Some(m) => decorate_charset(m)
+        .None => "application/octet-stream"
+    }
+}
+
+/// Returns `true` when `content_type` represents an HTML document eligible for live-reload injection.
+pub fn is_html_content_type(content_type: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(content_type)
+    lower == "text/html" || lower.starts_with("text/html;") || lower.starts_with("text/html ")
+}
+
+/// Returns `true` when `rel_path` looks like a static asset (so `--spa` must return 404 rather
+/// than falling back to `index.html`).
+pub fn has_asset_extension(rel_path: str) -> bool {
+    let ext: str = path_extension_lower(rel_path)
+    if ext.is_empty() {
+        return false
+    }
+    match ext {
+        "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "css" | "scss" | "sass" | "less"
+        | "json" | "map" | "xml" | "txt" | "csv" | "md" | "webmanifest"
+        | "svg" | "svgz" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "ico" | "bmp"
+        | "woff" | "woff2" | "ttf" | "otf" | "eot"
+        | "wasm" | "pdf" | "zip" | "gz" | "tar" | "br"
+        | "mp4" | "m4v" | "webm" | "ogv" | "ogg" | "oga" | "mp3" | "wav" | "flac" => true
+        _ => false
+    }
+}
