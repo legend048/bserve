@@ -38,7 +38,7 @@ TCP Listener (http.BoundServer)
 
 1. When `--watch` is passed, `src/watcher.blood` opens Blood's official `watch.Watch` backend (`inotify` + `epoll` on Linux, `FSEvents` on macOS, `ReadDirectoryChangesW` on Windows).
 2. `watch.Config` ignores VCS, dependency, and editor temp directories (`.git`, `.hg`, `.svn`, `node_modules`, `.venv`, `venv`, `__pycache__`, `.DS_Store`, `target`, `*.swp`, `*.swo`, `*.tmp`, `*~`) and coalesces rapid events over an `80ms` window.
-3. Every `75ms`, `WatchTicker` (`http.Ticker`) drains coalesced events non-blockingly, filters out blocked/sensitive relative paths, logs each changed file, and publishes a `reload` event to `http.SseHub`.
+3. A scoped `std.tasks` worker (`run_watch_worker` in `src/server.blood`) blocks up to `80ms` on `watch.Watch.next_batch`, filters out blocked/sensitive relative paths, logs each changed file, and publishes a `reload` event to the shareable `http.SseHub` (waking the HTTP reactor immediately with zero idle polling timer).
 4. Connected browsers listening on `/__bserve/events` via `EventSource` reload automatically and reconnect seamlessly on transient disconnects.
 
 ## Module Responsibilities

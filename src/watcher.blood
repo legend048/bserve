@@ -42,14 +42,15 @@ pub fn open_watcher(root_real: str) -> Option<watch.Watch> needs { std.sys.Fs } 
     }
 }
 
-/// Non-blockingly drains coalesced filesystem events and returns unique safe root-relative paths.
+/// Drains coalesced filesystem events (blocking up to `wait_ms`) and returns unique safe root-relative paths.
 /// Handles watcher overflow by rescanning and signaling a reload on `"."`.
 pub fn poll_watcher_changes(
     mut w: watch.Watch,
     root_real: str,
+    wait_ms: u64 = 0u64,
 ) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let events: Vec<watch.Event> = []
-    w.next_batch(mut events, 0u64) catch {
+    w.next_batch(mut events, wait_ms) catch {
         std.sys.IoError { .. } => return []
     }
 
@@ -72,4 +73,32 @@ pub fn poll_watcher_changes(
         changed.push(".")
     }
     changed
+}
+
+/// Polls `w` once for up to `wait_ms`, logs each changed path, and broadcasts a `reload` SSE frame
+/// via `http.SseHub`. Returns the number of changed paths published.
+pub fn pump_watcher_to_sse(
+    mut w: watch.Watch,
+    root_real: str,
+    quiet: bool,
+    colors: Colors,
+    mut seq: u64,
+    wait_ms: u64,
+) -> u64 needs { http.SseHub, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let changed: Vec<str> = poll_watcher_changes(mut w, root_real, wait_ms)
+    if changed.is_empty() {
+        return 0u64
+    }
+    seq = std.u64.wrapping_add(seq, 1u64)
+    let last_path: str = changed[changed.len() - 1u64].clone()
+    for rel in changed {
+        log_reload(quiet, colors, rel)
+    }
+    let frame: http.SseFrame = http.SseFrame {
+        event: "reload",
+        id: "$seq",
+        data: last_path,
+    }
+    let _ = http.SseHub.publish(RELOAD_TOPIC, frame)
+    changed.len()
 }

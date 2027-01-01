@@ -32,8 +32,8 @@ export BLOOD_CC="$HOME/.local/clang-18/bin/clang"
 - `src/listing.blood` — zero-dependency responsive HTML directory listing with strict escaping.
 - `src/static.blood` — request router, static file handler, `64 KiB` chunked streaming, SPA fallback, custom 404.
 - `src/logger.blood` — colored terminal banner, request logger, reload notifications, `NO_COLOR`/TTY handling.
-- `src/server.blood` — `http.Exchange`, `http.SseHub`, `http.Ticker`, `http.BoundServer`, signals, `--open`.
-- `src/main.blood` — CLI entrypoint providing `std.sys.Host` and `std.os.Libc`.
+- `src/server.blood` — `http.Exchange`, `run_watch_worker`, `prepare_server`, `--open`.
+- `src/main.blood` — CLI entrypoint providing `std.sys.Host`, `std.os.Libc`, `std.tasks.PoolTasks`, `http.SseHub`, and `BserveExchange`.
 
 ## Safety Notes
 - Handlers must never trap on untrusted request input (avoid unchecked integer overflow or out-of-bounds indexing).

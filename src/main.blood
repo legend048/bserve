@@ -3,7 +3,7 @@ namespace bserve
 
 /// Parses CLI arguments and runs the bserve development server.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let args: Vec<str> = std.os.args()
         let action: CliAction = parse_args(args.view_of()) catch {
             err => {
@@ -24,7 +24,105 @@ pub fn main() -> u8 {
                 }
                 EXIT_OK
             }
-            .Run(cfg) => run_server(mut cfg)
+            .Run(cfg) => {
+                let prep_res: Result<PreparedServer, u8> = prepare_server(move cfg)
+                let prep: PreparedServer = match move prep_res {
+                    .Ok(p) => move p
+                    .Err(code) => return code
+                }
+                let PreparedServer { cfg: pcfg, colors, server, handle, signals } = move prep
+                defer { std.sys.Signals.close(move signals) ?? () }
+                defer handle.release()
+                let bound_port: u16 = server.port()
+
+                let ok: bool = if pcfg.watch {
+                    let srv_slot: Option<http.BoundServer> = .Some(move server)
+                    defer {
+                        match move srv_slot { .Some(s) => s.close(), .None => {} }
+                    }
+                    try {
+                        provide {
+                            http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64u64, max_topics: 8u64, max_topics_per_conn: 4u64 })
+                            http.Ticker.None
+                            http.WorkerLane.None
+                            http.PipeLane.None
+                            BserveExchange(pcfg, colors)
+                        } {
+                            let ready: std.sync.WaitFlag = std.sync.WaitFlag.new()
+                            defer ready.close()
+                            let ok_flag: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                            let w_root: str = pcfg.root_real.clone()
+                            let w_quiet: bool = pcfg.quiet
+                            let run_ok: bool = true
+                            scope {
+                                let w_task = fork {
+                                    run_watch_worker(w_root, w_quiet, colors, handle.share(), ready, ok_flag)
+                                }
+                                let _ = ready.wait_timeout(5_000_000_000u64)
+                                let watch_active: bool = ok_flag.load(.Acquire)
+                                if !watch_active {
+                                    std.sys.Stdio.eprintln("bserve: warning: filesystem watcher unavailable; live reload disabled")
+                                }
+                                print_banner(pcfg, bound_port, colors, watch_active)
+                                if pcfg.open {
+                                    open_browser(pcfg.display_url(bound_port))
+                                }
+                                let taken_srv: Option<http.BoundServer> = std.mem.replace<Option<http.BoundServer>>(mut srv_slot, .None)
+                                let .Some(s) = move taken_srv else {
+                                    handle.shutdown()
+                                    w_task.join_ok()
+                                    return EXIT_RUNTIME
+                                }
+                                s.run_on_signals(signals) catch {
+                                    std.sys.IoError { kind, .. } => {
+                                        std.sys.Stdio.eprintln("bserve: server error: ${kind.message()}")
+                                        run_ok = false
+                                    }
+                                    http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                                        std.sys.Stdio.eprintln("bserve: route conflict")
+                                        run_ok = false
+                                    }
+                                }
+                                handle.shutdown()
+                                w_task.join_ok()
+                            }
+                            run_ok
+                        }
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            std.sys.Stdio.eprintln("bserve: failed to start live reload hub: ${kind.message()}")
+                            false
+                        }
+                    }
+                } else {
+                    print_banner(pcfg, bound_port, colors, false)
+                    if pcfg.open {
+                        open_browser(pcfg.display_url(bound_port))
+                    }
+                    provide {
+                        http.SseHub.None
+                        http.Ticker.None
+                        http.WorkerLane.None
+                        http.PipeLane.None
+                        BserveExchange(pcfg, colors)
+                    } {
+                        let run_ok: bool = true
+                        server.run_on_signals(signals) catch {
+                            std.sys.IoError { kind, .. } => {
+                                std.sys.Stdio.eprintln("bserve: server error: ${kind.message()}")
+                                run_ok = false
+                            }
+                            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                                std.sys.Stdio.eprintln("bserve: route conflict")
+                                run_ok = false
+                            }
+                        }
+                        run_ok
+                    }
+                }
+
+                if ok { EXIT_OK } else { EXIT_RUNTIME }
+            }
         }
     }
 }

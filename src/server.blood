@@ -144,52 +144,33 @@ pub layer BserveExchange(cfg: Config, colors: Colors): http.Exchange needs { htt
     }
 }
 
-/// Shared state protected by mutex for the periodic watcher ticker.
-priv struct WatchState {
-    priv watcher: Option<watch.Watch>
-    priv seq: u64
-}
-
-/// Periodic watcher ticker that drains coalesced filesystem events and broadcasts SSE reload frames.
-pub layer WatchTicker(cfg: Config, colors: Colors, w: std.sync.Shared<std.sync.Mutex<WatchState>>): http.Ticker needs { http.SseHub, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    fn on_tick(_now_ms: u64) -> http.TickAction {
-        let (changed, seq): (Vec<str>, u64) = std.sync.Shared.with_mutex<WatchState, (Vec<str>, u64)>(w) { mut slot =>
-            let taken: Option<watch.Watch> = std.mem.replace<Option<watch.Watch>>(mut slot.watcher, .None)
-            let list: Vec<str> = match move taken {
-                .Some(watcher) => {
-                    let evs: Vec<str> = poll_watcher_changes(mut watcher, cfg.root_real)
-                    let prev: Option<watch.Watch> = std.mem.replace<Option<watch.Watch>>(mut slot.watcher, .Some(move watcher))
-                    match move prev {
-                        .Some(old) => old.close()
-                        .None => {}
-                    }
-                    evs
-                }
-                .None => []
-            }
-            if !list.is_empty() {
-                slot.seq = std.u64.wrapping_add(slot.seq, 1u64)
-            }
-            (list, slot.seq)
-        }
-        if !changed.is_empty() {
-            let last_path: str = changed[changed.len() - 1u64].clone()
-            for rel in changed {
-                log_reload(cfg.quiet, colors, rel)
-            }
-            let frame: http.SseFrame = http.SseFrame {
-                event: "reload",
-                id: "$seq",
-                data: last_path,
-            }
-            let _ = http.SseHub.publish(RELOAD_TOPIC, frame)
-        }
-        .Continue
+/// Runs the recursive filesystem watcher loop on a scoped worker task and broadcasts changes
+/// through the shareable `http.SseHub` until the server begins stopping.
+pub fn run_watch_worker(
+    root_real: str,
+    quiet: bool,
+    colors: Colors,
+    move handle: http.ServerHandle,
+    ready: std.sync.WaitFlag,
+    ok_flag: std.sync.Atomic<bool>,
+) needs { http.SseHub, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    defer handle.release()
+    let .Some(w) = open_watcher(root_real) else {
+        ok_flag.store(false, .Release)
+        ready.notify_all()
+        return
+    }
+    defer w.close()
+    ok_flag.store(true, .Release)
+    ready.notify_all()
+    let seq: u64 = 0u64
+    while !handle.is_stopping() && !handle.is_done() {
+        let _ = pump_watcher_to_sse(mut w, root_real, quiet, colors, mut seq, 80u64)
     }
 }
 
 /// Builds the `http.ServerConfig` for `bserve` with bounded request limits and fast graceful drain.
-pub fn make_server_config(cfg: Config, watch_active: bool) -> http.ServerConfig {
+pub fn make_server_config(cfg: Config) -> http.ServerConfig {
     http.ServerConfig {
         addr: cfg.bind_ip,
         port: cfg.port,
@@ -204,7 +185,7 @@ pub fn make_server_config(cfg: Config, watch_active: bool) -> http.ServerConfig 
             linger_ms: 2000u64,
         },
         max_conns: 1024u64,
-        tick_ms: if watch_active { .Some(75u64) } else { .None },
+        tick_ms: .None,
         drain_ms: 2000u64,
         handshake_timeout_ms: 10_000u64,
     }
@@ -238,136 +219,52 @@ pub fn open_browser(url: str) needs { std.sys.Process } {
     }
 }
 
-/// Validates and resolves `cfg.root`, binds the HTTP listener, runs the event loop until `SIGINT`/`SIGTERM`,
-/// and cleans up watcher/signal/socket resources on exit.
-pub fn run_server(mut cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.os.Libc } {
+/// Validated, bound server resources ready to be served from `main`.
+pub linear struct PreparedServer {
+    pub cfg: Config
+    pub colors: Colors
+    pub server: http.BoundServer
+    pub handle: http.ServerHandle
+    pub signals: std.sys.SignalWatcher
+}
+
+/// Validates and resolves `cfg.root`, binds the TCP listener, and installs `SIGINT`/`SIGTERM` handlers.
+pub fn prepare_server(move cfg: Config) -> Result<PreparedServer, u8> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
     let colors: Colors = Colors.detect(cfg.no_color)
 
     let root_real: str = std.sys.Fs.resolve(cfg.root) catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("bserve: cannot access directory '${cfg.root}': ${kind.message()}")
-            return EXIT_RUNTIME
+            return .Err(EXIT_RUNTIME)
         }
     }
     let root_st: std.sys.Stat = std.sys.Fs.stat_os(std.path.OsPath.from_str(root_real)) catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("bserve: cannot stat directory '${cfg.root}': ${kind.message()}")
-            return EXIT_RUNTIME
+            return .Err(EXIT_RUNTIME)
         }
     }
     if !(root_st.kind is .Dir) {
         std.sys.Stdio.eprintln("bserve: '${cfg.root}' is not a directory")
-        return EXIT_RUNTIME
+        return .Err(EXIT_RUNTIME)
     }
-    cfg.root_real = root_real.clone()
+    cfg.root_real = root_real
 
-    let watcher_opt: Option<watch.Watch> = if cfg.watch {
-        match open_watcher(root_real) {
-            .Some(w) => .Some(move w)
-            .None => {
-                std.sys.Stdio.eprintln("bserve: warning: filesystem watcher unavailable; live reload disabled")
-                cfg.watch = false
-                .None
-            }
-        }
-    } else {
-        .None
-    }
-    let watch_active: bool = watcher_opt is .Some(_)
-
-    let srv_cfg: http.ServerConfig = make_server_config(cfg, watch_active)
+    let srv_cfg: http.ServerConfig = make_server_config(cfg)
     let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(move srv_cfg) catch {
         std.sys.IoError { kind, .. } => {
-            match move watcher_opt { .Some(w) => w.close(), .None => {} }
             std.sys.Stdio.eprintln("bserve: failed to bind ${cfg.host}:${cfg.port}: ${kind.message()}")
-            return EXIT_RUNTIME
+            return .Err(EXIT_RUNTIME)
         }
     }
-    let bound_port: u16 = server.port()
-    handle.release()
 
     let signals_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([.Int, .Term])
     let .Ok(signals) = move signals_res else {
+        handle.release()
         server.close()
-        match move watcher_opt { .Some(w) => w.close(), .None => {} }
         std.sys.Stdio.eprintln("bserve: failed to install signal handler")
-        return EXIT_RUNTIME
-    }
-    defer { std.sys.Signals.close(move signals) ?? () }
-
-    print_banner(cfg, bound_port, colors, watch_active)
-    if cfg.open {
-        open_browser(cfg.display_url(bound_port))
+        return .Err(EXIT_RUNTIME)
     }
 
-    let ok: bool = match move watcher_opt {
-        .Some(watcher) => {
-            let w_shared: std.sync.Shared<std.sync.Mutex<WatchState>> = std.sync.Shared.new_mutex<WatchState>(WatchState { watcher: .Some(move watcher), seq: 0u64 })
-            defer {
-                std.sync.Shared.release_with<std.sync.Mutex<WatchState>>(move w_shared, |move m: std.sync.Mutex<WatchState>| {
-                    let WatchState { watcher: leftover, seq: _ } = std.sync.Mutex.into_inner<WatchState>(move m)
-                    match move leftover { .Some(w) => w.close(), .None => {} }
-                })
-            }
-            let srv_slot: Option<http.BoundServer> = .Some(move server)
-            defer {
-                match move srv_slot { .Some(s) => s.close(), .None => {} }
-            }
-            try {
-                provide {
-                    http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64u64, max_topics: 8u64, max_topics_per_conn: 4u64 })
-                    http.WorkerLane.None
-                    http.PipeLane.None
-                    BserveExchange(cfg, colors)
-                    WatchTicker(cfg, colors, w_shared)
-                } {
-                    let taken_srv: Option<http.BoundServer> = std.mem.replace<Option<http.BoundServer>>(mut srv_slot, .None)
-                    let .Some(s) = move taken_srv else { return EXIT_RUNTIME }
-                    let run_ok: bool = true
-                    s.run_on_signals(signals) catch {
-                        std.sys.IoError { kind, .. } => {
-                            std.sys.Stdio.eprintln("bserve: server error: ${kind.message()}")
-                            run_ok = false
-                        }
-                        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-                            std.sys.Stdio.eprintln("bserve: route conflict")
-                            run_ok = false
-                        }
-                    }
-                    run_ok
-                }
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-        }
-        .None => {
-            provide {
-                http.SseHub.None
-                http.Ticker.None
-                http.WorkerLane.None
-                http.PipeLane.None
-                BserveExchange(cfg, colors)
-            } {
-                let run_ok: bool = true
-                server.run_on_signals(signals) catch {
-                    std.sys.IoError { kind, .. } => {
-                        std.sys.Stdio.eprintln("bserve: server error: ${kind.message()}")
-                        run_ok = false
-                    }
-                    http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-                        std.sys.Stdio.eprintln("bserve: route conflict")
-                        run_ok = false
-                    }
-                }
-                run_ok
-            }
-        }
-    }
-
-    if ok {
-        EXIT_OK
-    } else {
-        std.sys.Stdio.eprintln("bserve: server terminated with an error")
-        EXIT_RUNTIME
-    }
+    .Ok(PreparedServer { cfg, colors, server, handle, signals })
 }

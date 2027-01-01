@@ -225,8 +225,8 @@ test "live reload injects script into HTML only and leaves disk untouched" {
     }
 }
 
-@target(os: "linux")
 test "symlink escape and dotfile symlink targets are blocked" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         let outer = std.r#test.TempDir.with_prefix("bserve-sym-outer")?
         defer { outer.close() ?? () }
@@ -292,60 +292,47 @@ test "large files stream over 1 MiB via Outcome.Pull with exact HEAD parity" {
     }
 }
 
-@target(os: "linux")
 test "watcher detects file changes, ignores .git, and publishes SSE reload frames" {
-    provide { std.sys.Host, std.os.Libc } {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 16u64, max_topics: 4u64, max_topics_per_conn: 4u64 }) } {
         let tmp = std.r#test.TempDir.with_prefix("bserve-watch")?
         defer { tmp.close() ?? () }
         let root = std.sys.Fs.resolve(tmp.path())?
 
-        std.sys.Fs.create_dir(tmp.join(".git"))?
-        std.sys.Fs.write(tmp.join("index.html"), std.bytes.of_str("<h1>v1</h1>"))?
+        std.sys.Fs.create_dir(tmp.join(".git")?)?
+        std.sys.Fs.write(tmp.join("index.html")?, std.bytes.of_str("<h1>v1</h1>"))?
 
         let .Some(w) = open_watcher(root) else { assert false; return }
-        let w_shared: std.sync.Shared<std.sync.Mutex<WatchState>> = std.sync.Shared.new_mutex<WatchState>(WatchState { watcher: .Some(move w), seq: 0u64 })
-        defer {
-            std.sync.Shared.release_with<std.sync.Mutex<WatchState>>(move w_shared, |move m: std.sync.Mutex<WatchState>| {
-                let WatchState { watcher: leftover, seq: _ } = std.sync.Mutex.into_inner<WatchState>(move m)
-                match move leftover { .Some(ow) => ow.close(), .None => {} }
-            })
-        }
+        defer w.close()
 
-        let cfg = make_test_cfg(root, true, false, false)
         let colors = Colors { enabled: false }
         let conn = http.ConnId { slot: 0u32, gen: 1u32 }
+        assert http.SseHub.subscribe(conn, RELOAD_TOPIC)
+        assert http.SseHub.subscriber_count(RELOAD_TOPIC) == 1u64
 
-        provide {
-            http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 16u64, max_topics: 4u64, max_topics_per_conn: 4u64 })
-            WatchTicker(cfg, colors, w_shared)
-        } {
-            assert http.SseHub.subscribe(conn, RELOAD_TOPIC)
-            assert http.SseHub.subscriber_count(RELOAD_TOPIC) == 1u64
+        std.sys.Fs.write(tmp.join(".git/ignored")?, std.bytes.of_str("noise"))?
+        std.sys.Fs.write(tmp.join("index.html")?, std.bytes.of_str("<h1>v2</h1>"))?
 
-            std.sys.Fs.write(tmp.join(".git/ignored"), std.bytes.of_str("noise"))?
-            std.sys.Fs.write(tmp.join("index.html"), std.bytes.of_str("<h1>v2</h1>"))?
-
-            let got_reload: bool = false
-            let attempts: u64 = 0u64
-            while attempts < 20u64 && !got_reload {
-                let sc = std.sys.command("sleep")
-                std.sys.arg(mut sc, "0.05")
-                let _ = std.sys.Process.run(sc)?
-                let _ = http.Ticker.on_tick(0u64)
-                let drained = http.SseHub.drain_pending()
-                for ev in drained {
-                    if ev.frame.event == "reload" {
-                        assert !ev.frame.data.contains(".git")
-                        got_reload = true
-                    }
+        let got_reload: bool = false
+        let seq: u64 = 0u64
+        let attempts: u64 = 0u64
+        while attempts < 20u64 && !got_reload {
+            let _ = pump_watcher_to_sse(mut w, root, true, colors, mut seq, 50u64)
+            let drained = http.SseHub.drain_pending()
+            for ev in drained {
+                if ev.frame.event == "reload" {
+                    assert !ev.frame.data.contains(".git")
+                    got_reload = true
                 }
+            }
+            if !got_reload {
                 attempts += 1u64
             }
-            assert got_reload
-
-            http.SseHub.unsubscribe_all(conn)
-            assert http.SseHub.subscriber_count(RELOAD_TOPIC) == 0u64
         }
+        assert got_reload
+
+        http.SseHub.unsubscribe_all(conn)
+        assert http.SseHub.subscriber_count(RELOAD_TOPIC) == 0u64
     }
 }
 
