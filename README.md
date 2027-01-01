@@ -7,8 +7,7 @@
 ## Status
 
 - **Current version:** `v0.1.0` (early release, built on pre-1.0 Blood `v0.0.27`)
-- **Verified target:** Linux `x86_64` (built, tested, and benchmarked locally)
-- **CI-configured targets:** Linux `x86_64`, Linux `arm64`, macOS `arm64` (unverified until run in GitHub Actions)
+- **Verified targets:** Linux `x86_64`, Linux `arm64`, macOS `arm64` (checked, linted, tested, and release-built in CI)
 - **Windows:** Experimental; see [docs/windows.md](docs/windows.md) for required LLVM and MSVC Build Tools
 
 `bserve` is a **local development server**. It is not intended or audited for production internet traffic.

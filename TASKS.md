@@ -32,4 +32,5 @@
 - [x] Write `docs/architecture.md`, `docs/security.md`, `docs/windows.md`
 - [x] Add GitHub Actions (`ci.yml`, `release.yml`), issue/PR templates, and install scripts
 - [x] Sync complete project to WSL native folder `/home/prakhar/projects/bserve` and verify parity
-- [ ] Run CI matrix on GitHub Actions (Linux arm64, macOS arm64) and verify native Windows build once LLVM + MSVC Build Tools are available
+- [x] Verify CI matrix on GitHub Actions (Linux x86_64, Linux arm64, macOS arm64)
+- [ ] Verify native Windows build once LLVM + MSVC Build Tools are available
